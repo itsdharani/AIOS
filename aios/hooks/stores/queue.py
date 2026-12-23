@@ -10,6 +10,11 @@ def getMessage(q: List):
 
 def addMessage(q: List, message: str):
     # q.append(message)
+    trace_context = getattr(message, "casp_trace_context", None)
+    if trace_context is not None:
+        # Stamp immediately before Queue.put wakes the FIFO consumer. Marking
+        # afterward can race with dispatch and produce a negative wait time.
+        trace_context.mark_queue_inserted()
     q.put(message)
     return None
 

@@ -11,6 +11,9 @@
 
 AIOS is the AI Agent Operating System, which embeds large language model (LLM) into the operating system and facilitates the development and deployment of LLM-based AI Agents. AIOS is designed to address problems (e.g., scheduling, context switch, memory management, storage management, tool management, Agent SDK management, etc.) during the development and deployment of LLM-based agents, towards a better AIOS-Agent ecosystem for agent developers and agent users. AIOS includes the AIOS Kernel (this [AIOS](https://github.com/agiresearch/AIOS) repository) and the AIOS SDK (the [Cerebrum](https://github.com/agiresearch/Cerebrum) repository). AIOS supports both Web UI and Terminal UI.
 
+For CASP's opt-in runtime tracing, offline mock experiments, data format and
+verification details, see [CASP runtime instrumentation](docs/CASP_RUNTIME_INSTRUMENTATION.md).
+
 ## 🏠 Architecture of AIOS
 ### Overview
 <p align="center">

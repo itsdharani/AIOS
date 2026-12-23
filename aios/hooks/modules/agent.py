@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor, Future
 from random import randint
 from typing import Any, Tuple, Callable, Dict
+import threading
 from aios.syscall.syscall import useSysCall
 from aios.hooks.types.agent import AgentSubmitDeclaration, FactoryParams
 from aios.hooks.utils.validate import validate
@@ -8,8 +9,14 @@ from aios.hooks.stores import queue as QueueStore, processes as ProcessStore
 
 # from aios.hooks.utils import generate_random_string
 from cerebrum.manager.agent import AgentManager
+from aios.casp_instrumentation import (
+    bind_agent_execution,
+    get_instrumentation,
+    install_agent_execution_transport,
+)
 
 ids = []
+_ids_lock = threading.Lock()
 
 @validate(FactoryParams)
 def useFactory(
@@ -17,6 +24,8 @@ def useFactory(
 ) -> Tuple[Callable[[AgentSubmitDeclaration], int], Callable[[str], Dict[str, Any]]]:
     thread_pool = ThreadPoolExecutor(max_workers=params.max_workers)
     manager = AgentManager('https://app.aios.foundation')
+    if get_instrumentation().enabled:
+        install_agent_execution_transport()
 
     send_request, _, _ = useSysCall()
 
@@ -31,7 +40,7 @@ def useFactory(
         Returns:
             int: A unique process ID for the submitted agent.
         """
-        def run_agent(agent_name: str, task):
+        def run_agent(agent_name: str, task, execution_id: int):
             # is_local = False
 
             # if agent_name.count('/') >= 3:
@@ -57,20 +66,25 @@ def useFactory(
 
             # agent.send_request = send_request
 
-            return agent.run(task)
+            with bind_agent_execution(execution_id):
+                return agent.run(task)
         
         # print(declaration_params.agent_name, declaration_params.task_input)
+
+        # Reserve the execution ID before starting the worker so its first
+        # request can carry the correct correlation ID, even under concurrency.
+        with _ids_lock:
+            process_id = randint(100000, 999999)
+            while process_id in ids or process_id in ProcessStore.AGENT_PROCESSES:
+                process_id = randint(100000, 999999)
+            ids.append(process_id)
 
         _submitted_agent: Future = thread_pool.submit(
             run_agent,
             declaration_params.agent_name,
             declaration_params.task_input,
+            process_id,
         )
-
-        # Generate a unique process ID
-        process_id = randint(100000, 999999)
-        while process_id in ids:
-            process_id = randint(100000, 999999)
 
         ProcessStore.addProcess(_submitted_agent, process_id)
 

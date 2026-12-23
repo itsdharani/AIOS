@@ -124,6 +124,9 @@ class FIFOScheduler(BaseScheduler):
             ```
         """
         try:
+            trace_context = getattr(syscall, "casp_trace_context", None)
+            if trace_context is not None:
+                trace_context.mark_dispatch()
             syscall.set_status("executing")
             self.logger.log(
                 f"{syscall.agent_name} is executing {syscall_type} syscall.\n",
@@ -172,6 +175,9 @@ class FIFOScheduler(BaseScheduler):
         start_time = time.time()
         for syscall in batch:
             try:
+                trace_context = getattr(syscall, "casp_trace_context", None)
+                if trace_context is not None:
+                    trace_context.mark_dispatch()
                 syscall.set_status("executing")
                 
                 logger.info(f"{syscall.agent_name} preparing batched {syscall_type} syscall.")

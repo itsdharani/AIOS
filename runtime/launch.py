@@ -21,6 +21,11 @@ from aios.hooks.modules.scheduler import rr_scheduler_nonblock as rr_scheduler
 
 from aios.syscall.syscall import useSysCall
 from aios.config.config_manager import config
+from aios.casp_instrumentation import (
+    bind_request_context,
+    configure_instrumentation,
+    get_instrumentation,
+)
 from aios.memory.context_injector import ContextInjector
 from aios.memory.conversation_extractor import ConversationExtractor
 
@@ -119,6 +124,9 @@ class QueryRequest(BaseModel):
     agent_name: str
     query_type: Literal["llm", "tool", "storage", "memory"]
     query_data: LLMQuery | ToolQuery | StorageQuery | MemoryQuery
+    # Added by the in-process Cerebrum transport to correlate requests with
+    # the AIOS agent execution that issued them. Older clients may omit it.
+    agent_execution_id: Optional[int] = None
     # Optional per-request end-user identity for memory scoping.
     # When provided, context injection uses this instead of the
     # global latest_user_id, preventing cross-user contamination
@@ -306,6 +314,14 @@ def initialize_components() -> dict:
     }
     
     try:
+        # Instrumentation is disabled by default and does not select or alter
+        # the scheduler. Offline mock runs patch only LiteLLM's provider edge.
+        if os.environ.get("CASP_MOCK_PROVIDER", "0").lower() in {"1", "true", "yes"}:
+            from aios.casp_mock_provider import install_mock_provider
+
+            install_mock_provider(os.environ.get("CASP_MOCK_SCENARIO", "success"))
+        configure_instrumentation(config.config.get("casp_instrumentation", {}))
+
         # Load configurations
         llms_config = config.get_llms_config()
         storage_config = config.get_storage_config()
@@ -726,74 +742,75 @@ async def cleanup_components():
 
 @app.post("/query")
 async def handle_query(request: QueryRequest):
+    tracer = get_instrumentation()
+    trace_context = tracer.begin_request(
+        agent_execution_id=request.agent_execution_id,
+        agent_id=request.agent_name,
+        request_type=request.query_type,
+    )
     try:
-        if request.query_type == "llm":
-            query_required_llms = request.query_data.llms
-            if query_required_llms is None:
-                if len(selected_llms["llms"]) > 0:
-                    query_required_llms = copy.deepcopy(selected_llms["llms"])
-                
-            else:
-                if len(selected_llms["llms"]) > 0:
-                    # Check if selected LLMs contain all required LLMs
+        with bind_request_context(trace_context):
+            if request.query_type == "llm":
+                query_required_llms = request.query_data.llms
+                if query_required_llms is None:
+                    if len(selected_llms["llms"]) > 0:
+                        query_required_llms = copy.deepcopy(selected_llms["llms"])
+                elif len(selected_llms["llms"]) > 0:
                     for required_llm in query_required_llms:
-                        if not any(required_llm["name"] == sel["name"] and required_llm["provider"] == sel["provider"] 
-                                for sel in selected_llms["llms"]):
-                            raise ValueError(f"Required LLM {required_llm['name']} from {required_llm['provider']} is not selected")
-                        
-            query = LLMQuery(
-                llms=query_required_llms,
-                messages=request.query_data.messages,
-                tools=request.query_data.tools,
-                action_type=request.query_data.action_type,
-                message_return_type=request.query_data.message_return_type,
-            )
-            # Attach per-request user_id so context injection can
-            # scope memory retrieval to the correct end-user.
-            # This private attr avoids modifying the Cerebrum SDK.
-            if request.user_id:
-                query._request_user_id = request.user_id
-                logger.debug(
-                    "LLM query request_user_id=%s",
-                    request.user_id,
+                        if not any(
+                            required_llm["name"] == selected["name"]
+                            and required_llm["provider"] == selected["provider"]
+                            for selected in selected_llms["llms"]
+                        ):
+                            raise ValueError(
+                                f"Required LLM {required_llm['name']} from "
+                                f"{required_llm['provider']} is not selected"
+                            )
+
+                query = LLMQuery(
+                    llms=query_required_llms,
+                    messages=request.query_data.messages,
+                    tools=request.query_data.tools,
+                    action_type=request.query_data.action_type,
+                    message_return_type=request.query_data.message_return_type,
                 )
-            result_dict = await asyncio.to_thread(
-                execute_request, # The method to call
-                request.agent_name,               # First arg to execute_request
-                query                # Second arg to execute_request
-            )
-            
-            return result_dict
-        
-        elif request.query_type == "storage":
-            query = StorageQuery(
-                params=request.query_data.params,
-                operation_type=request.query_data.operation_type
-            )
-            return execute_request(request.agent_name, query)
-        elif request.query_type == "tool":
-            query = ToolQuery(
-                params=request.query_data.params,
-                operation_type=request.query_data.operation_type
-            )
-            return execute_request(request.agent_name, query)
-        elif request.query_type == "memory":
-            _mem_params = request.query_data.params or {}
-            logger.info(
-                "MEMORY QUERY RECEIVED: agent=%s, op=%s, "
-                "metadata_user_id=%s",
-                request.agent_name,
-                request.query_data.operation_type,
-                _mem_params.get("user_id")
-                or _mem_params.get("metadata", {}).get("user_id")
-                or "<none>",
-            )
-            query = MemoryQuery(
-                params=request.query_data.params,
-                operation_type=request.query_data.operation_type
-            )
-            return execute_request(request.agent_name, query)
+                if request.user_id:
+                    query._request_user_id = request.user_id
+                    logger.debug("LLM query request_user_id=%s", request.user_id)
+                return await asyncio.to_thread(
+                    execute_request, request.agent_name, query
+                )
+
+            if request.query_type == "storage":
+                query = StorageQuery(
+                    params=request.query_data.params,
+                    operation_type=request.query_data.operation_type,
+                )
+                return execute_request(request.agent_name, query)
+            if request.query_type == "tool":
+                query = ToolQuery(
+                    params=request.query_data.params,
+                    operation_type=request.query_data.operation_type,
+                )
+                return execute_request(request.agent_name, query)
+            if request.query_type == "memory":
+                params = request.query_data.params or {}
+                logger.info(
+                    "MEMORY QUERY RECEIVED: agent=%s, op=%s, metadata_user_id=%s",
+                    request.agent_name,
+                    request.query_data.operation_type,
+                    params.get("user_id")
+                    or params.get("metadata", {}).get("user_id")
+                    or "<none>",
+                )
+                query = MemoryQuery(
+                    params=request.query_data.params,
+                    operation_type=request.query_data.operation_type,
+                )
+                return execute_request(request.agent_name, query)
     except Exception as e:
+        if trace_context is not None:
+            trace_context.finish(error=e)
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.post("/core/config/update")

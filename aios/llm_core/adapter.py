@@ -22,6 +22,7 @@ import traceback
 import litellm
 import requests
 from .utils import check_availability_for_selected_llm_lists
+from aios.casp_instrumentation import bind_provider_context, call_provider
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
@@ -417,7 +418,10 @@ class LLMAdapter:
         elif isinstance(error, APIError): # General API error from provider
             status_code = 502 # Bad Gateway (if error seems provider-side)
             user_message = f"API Error from model '{model_name}'. The provider reported an issue."
-        elif isinstance(error, litellm.exceptions.NotFound):
+        elif (
+            isinstance(getattr(litellm.exceptions, "NotFound", None), type)
+            and isinstance(error, getattr(litellm.exceptions, "NotFound"))
+        ):
             status_code = 404 # Not Found
             user_message = f"Model Not Found: The specified model '{model_name}' could not be found or accessed."
         # --- Add more specific exception checks as needed ---
@@ -740,18 +744,27 @@ class LLMAdapter:
             
             # --- Model Response Generation ---
             try:
-                completed_response, finished = self._get_model_response(
-                    model_name=model_name,
-                    model=model_identifier,
-                    messages=messages,
-                    tools=prepared_tools, # Use prepared tools
-                    llm_syscall=llm_syscall,
-                    api_base=api_base,
-                    message_return_type=message_return_type,
-                    response_format=response_format,
-                    temperature=temperature,
-                    max_tokens=max_tokens
+                trace_context = getattr(llm_syscall, "casp_trace_context", None)
+                provider_name = model_config.backend or "unknown"
+                provider_model = (
+                    model_identifier if isinstance(model_identifier, str)
+                    else model_name
                 )
+                with bind_provider_context(
+                    trace_context, provider_name, str(provider_model)
+                ):
+                    completed_response, finished = self._get_model_response(
+                        model_name=model_name,
+                        model=model_identifier,
+                        messages=messages,
+                        tools=prepared_tools, # Use prepared tools
+                        llm_syscall=llm_syscall,
+                        api_base=api_base,
+                        message_return_type=message_return_type,
+                        response_format=response_format,
+                        temperature=temperature,
+                        max_tokens=max_tokens
+                    )
             except Exception as e:
                 # Handle errors specifically from _get_model_response (API errors, timeouts etc.)
                 # The exception 'e' here could be a custom exception raised by _get_model_response
@@ -915,7 +928,8 @@ class LLMAdapter:
                     # Use OpenAI client (for vLLM, SGLang, or direct OpenAI)
                     logger.debug(f"[{model_name}] Calling OpenAI client for model: {model_name}")
                     # OpenAI client raises specific exceptions
-                    response = model.chat.completions.create(
+                    response = call_provider(
+                        model.chat.completions.create,
                         model=model_name, # Pass the specific model name if needed by the endpoint
                         **completion_kwargs
                     )
