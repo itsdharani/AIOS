@@ -8,9 +8,10 @@ currently exposes. It does not add a scheduling policy.
 
 The design was checked against these files in the adjacent Capstone repository:
 
-* `../../Capstone/Literature_Survey2.md` describes online subtask scheduling with
-  no future workflow lookahead. Its proposed signals include readiness,
-  dependencies, deadlines, flexibility, generation contention and carbon.
+* `../../Capstone/CASP_LITERATURE_SURVEY.md` defines the corrected research
+  question, prior-work overlap, and hypotheses that remain unverified.
+* `../../Capstone/CASP_IMPLEMENTATION_PLAN.md` documents implementation boundaries,
+  proposed semantic mapping, evaluation protocol, and current status.
 * `../../Capstone/casp-agent-lab/docs/DATASET_SCHEMA.md` defines run-relative
   monotonic millisecond timings and separates operational attempts from
   semantic task records.
