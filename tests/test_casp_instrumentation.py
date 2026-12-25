@@ -18,11 +18,13 @@ os.environ.setdefault(
 from aios.casp_instrumentation import (
     CASPInstrumentation,
     bind_agent_execution,
+    bind_provider_context,
     bind_request_context,
     configure_instrumentation,
     install_agent_execution_transport,
     restore_agent_execution_transport,
     sanitize_error,
+    current_provider_request_context,
 )
 from aios.casp_mock_provider import MockProviderFailure, mock_completion
 from aios.hooks.stores.queue import addMessage
@@ -49,6 +51,19 @@ def make_tracer(path, *, enabled=True, clock=None):
         clock_ns=clock or StepClock(),
         wall_clock=lambda: "2026-01-02T03:04:05.000000+00:00",
     )
+
+
+def test_provider_context_accessor_returns_worker_bound_request(tmp_path):
+    tracer = make_tracer(tmp_path / "provider-context.jsonl")
+    context = tracer.begin_request(
+        agent_execution_id=920001,
+        agent_id="example/assistant_agent",
+        request_type="llm",
+    )
+    assert current_provider_request_context() is None
+    with bind_provider_context(context, "mock", "mock/casp-deterministic-v1"):
+        assert current_provider_request_context() is context
+    assert current_provider_request_context() is None
 
 
 def read_records(path):

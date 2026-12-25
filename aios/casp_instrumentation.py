@@ -329,6 +329,17 @@ def current_request_context() -> TraceContext | None:
     return _REQUEST_CONTEXT.get()
 
 
+def current_provider_request_context() -> TraceContext | None:
+    """Return the trace bound to the provider worker, if one is active.
+
+    AIOS provider calls may run in an executor thread where the inbound HTTP
+    request ContextVar is not propagated. `bind_provider_context()` carries
+    the same TraceContext explicitly across that boundary.
+    """
+    scope = _PROVIDER_CONTEXT.get()
+    return scope[0] if scope is not None else None
+
+
 @contextmanager
 def bind_request_context(context: TraceContext | None) -> Iterator[None]:
     token = _REQUEST_CONTEXT.set(context)
