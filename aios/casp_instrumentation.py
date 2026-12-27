@@ -129,15 +129,27 @@ class TraceContext:
             self._deferral_selector = selector
             self._deferral_status = "held"
 
-    def release_deferral(self) -> None:
+    def release_deferral(self) -> bool:
         with self._lock:
-            if self._deferral_status != "held":
-                return
+            # A request may have timed out or been cancelled while it was in
+            # the timer heap. Do not make a terminal request ready to dispatch.
+            if self._finished or self._deferral_status != "held":
+                return False
             self._timestamps.setdefault("deferral_release", (self._clock_ns(), self._wall_clock()))
             self._deferral_status = "released"
+            return True
 
-    def mark_dispatch(self) -> None:
-        self._mark("dispatch")
+    def mark_dispatch(self) -> bool:
+        """Record the dispatch boundary once, unless this request is terminal."""
+        with self._lock:
+            if self._finished:
+                return False
+            self._timestamps.setdefault("dispatch", (self._clock_ns(), self._wall_clock()))
+            return True
+
+    def terminal_snapshot(self) -> tuple[bool, str, str | None]:
+        with self._lock:
+            return self._finished, self._status, self._error
 
     def has_timestamp(self, name: str) -> bool:
         with self._lock:

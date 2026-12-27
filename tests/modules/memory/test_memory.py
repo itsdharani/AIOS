@@ -3,7 +3,7 @@ from typing import Dict, Any, Optional, List
 
 from cerebrum.memory.apis import (
     create_memory,
-    read_memory,
+    get_memory,
     update_memory,
     delete_memory,
     search_memories,
@@ -171,7 +171,7 @@ class TestMemoryAPIs(unittest.TestCase):
             if not self.memory_id:
                 self.fail("Failed to create test memory")
         
-        response = read_memory(
+        response = get_memory(
             agent_name=self.agent_name,
             memory_id=self.memory_id,
             base_url=self.base_url
@@ -230,7 +230,7 @@ class TestMemoryAPIs(unittest.TestCase):
         resp_data = self._get_response_data(response)
         
         # Verify the update by reading the memory again
-        read_response = read_memory(
+        read_response = get_memory(
             agent_name=self.agent_name,
             memory_id=test_memory_id,
             base_url=self.base_url
@@ -298,7 +298,7 @@ class TestMemoryAPIs(unittest.TestCase):
         resp_data = self._get_response_data(response)
         
         # Verify the update by reading the memory again
-        read_response = read_memory(
+        read_response = get_memory(
             agent_name=self.agent_name,
             memory_id=test_memory_id,
             base_url=self.base_url
@@ -361,7 +361,7 @@ class TestMemoryAPIs(unittest.TestCase):
         resp_data = self._get_response_data(response)
         
         # Verify the update by reading the memory again
-        read_response = read_memory(
+        read_response = get_memory(
             agent_name=self.agent_name,
             memory_id=test_memory_id,
             base_url=self.base_url
@@ -477,7 +477,7 @@ class TestMemoryAPIs(unittest.TestCase):
         resp_data = self._get_response_data(response)
         
         # Verify the deletion by trying to read the memory
-        read_response = read_memory(
+        read_response = get_memory(
             agent_name=self.agent_name,
             memory_id=memory_id_to_delete,
             base_url=self.base_url
@@ -501,7 +501,7 @@ class TestMemoryAPIs(unittest.TestCase):
         """Test error handling in memory operations."""
         non_existent_memory = "non_existent_memory_id_12345"
         
-        response = read_memory(
+        response = get_memory(
             agent_name=self.agent_name,
             memory_id=non_existent_memory,
             base_url=self.base_url

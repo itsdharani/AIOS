@@ -194,19 +194,36 @@ class FIFOScheduler(BaseScheduler):
             return
 
         start_time = time.time()
+        prepared_batch = []
+        cancelled = []
+        deferral_enabled = getattr(getattr(self, "request_deferral", None), "enabled", False)
         for syscall in batch:
             try:
                 trace_context = getattr(syscall, "casp_trace_context", None)
-                if trace_context is not None:
-                    trace_context.mark_dispatch()
+                if deferral_enabled:
+                    # Use the same lock as stop(): a request is either
+                    # cancelled before dispatch or marked at the batch handoff.
+                    with self._deferral_condition:
+                        if not self.active or (
+                            trace_context is not None and not trace_context.mark_dispatch()
+                        ):
+                            cancelled.append(syscall)
+                            continue
+                elif trace_context is not None and not trace_context.mark_dispatch():
+                    cancelled.append(syscall)
+                    continue
                 syscall.set_status("executing")
                 
                 logger.info(f"{syscall.agent_name} preparing batched {syscall_type} syscall.")
                 syscall.set_start_time(start_time)
+                prepared_batch.append(syscall)
             except Exception as e:
                 logger.error(f"Error preparing syscall {getattr(syscall, 'agent_name', 'unknown')} for batch execution: {str(e)}")
                 continue
 
+        for syscall in cancelled:
+            self._cancel_deferred_llm_request(syscall)
+        batch = prepared_batch
         if not batch:
             logger.warning(f"Empty batch after preparation for {syscall_type}, skipping execution.")
             return
@@ -312,14 +329,6 @@ class FIFOScheduler(BaseScheduler):
             batch = list(self._released_deferrals)
             self._released_deferrals.clear()
             if self.active:
-                # Committing dispatch while holding the same lock used by
-                # stop() makes shutdown either cancel a queued request or
-                # observe it as already dispatched; no request is lost in
-                # the handoff window.
-                for syscall in batch:
-                    context = getattr(syscall, "casp_trace_context", None)
-                    if context is not None:
-                        context.mark_dispatch()
                 return batch, []
             return [], batch
 
@@ -327,6 +336,7 @@ class FIFOScheduler(BaseScheduler):
         """Release due holds on a timer thread without blocking FIFO batching."""
         cancelled = []
         while True:
+            terminal_to_wake = None
             with self._deferral_condition:
                 while self.active and not self._deferral_heap:
                     self._deferral_condition.wait()
@@ -343,9 +353,15 @@ class FIFOScheduler(BaseScheduler):
                     continue
                 heapq.heappop(self._deferral_heap)
                 context = getattr(item.syscall, "casp_trace_context", None)
-                if context is not None:
-                    context.release_deferral()
-                self._released_deferrals.append(item.syscall)
+                if context is not None and context.release_deferral():
+                    self._released_deferrals.append(item.syscall)
+                else:
+                    # A terminal request can stay in the heap until its
+                    # bounded timer expires, but must never reach the provider.
+                    terminal_to_wake = item.syscall
+
+            if terminal_to_wake is not None:
+                self._cancel_deferred_llm_request(terminal_to_wake)
 
         for syscall in cancelled:
             self._cancel_deferred_llm_request(syscall)
@@ -354,17 +370,22 @@ class FIFOScheduler(BaseScheduler):
     def _cancel_deferred_llm_request(syscall: Any) -> None:
         """Wake an agent whose not-yet-dispatched request is cancelled at shutdown."""
         context = getattr(syscall, "casp_trace_context", None)
+        status = "cancelled"
+        error = "LLM request cancelled because AIOS scheduler shut down before dispatch."
         if context is not None:
-            context.finish(
-                error="LLM request cancelled because AIOS scheduler shut down before dispatch.",
-                terminal_status="cancelled",
-            )
+            finished, existing_status, existing_error = context.terminal_snapshot()
+            if finished:
+                status = existing_status
+                error = existing_error or "LLM request became terminal before provider dispatch."
+            else:
+                context.finish(error=error, terminal_status="cancelled")
+        status_code = 504 if status == "timed_out" else 503
         try:
             syscall.set_response(LLMResponse(
                 response_message=None,
-                error="LLM request cancelled because AIOS scheduler shut down before dispatch.",
+                error=error,
                 finished=True,
-                status_code=503,
+                status_code=status_code,
             ))
             syscall.set_status("done")
             syscall.set_end_time(time.time())

@@ -27,6 +27,7 @@ class FakeSyscall:
         self.status = "active"
         self.response = None
         self.pid = context.aios_pid
+        self.agent_name = context.agent_id
 
     def set_status(self, value):
         self.status = value
@@ -215,6 +216,63 @@ def test_immediate_nonselected_request_and_provider_failure_are_recorded(tmp_pat
     assert record["assigned_deferral_duration_ms"] is None
     assert record["provider_duration_ms"] is not None
     assert record["error"] == "mock provider timeout"
+
+
+def test_dispatch_timestamp_is_not_recorded_when_timer_releases_request(tmp_path):
+    tracer = CASPInstrumentation(True, tmp_path / "dispatch-boundary.jsonl", run_id="dispatch-boundary")
+    context, syscall, _ = make_request(tracer, "example/assistant_agent", 450, 145)
+    scheduler = make_scheduler(Queue(), deferral={
+        "enabled": True,
+        "agent_ids": ["example/assistant_agent"],
+        "hold_ms": 25,
+        "max_hold_ms": 50,
+    })
+    context.mark_eligible()
+    context.begin_deferral(25, "agent_id:example/assistant_agent")
+    assert context.release_deferral()
+    scheduler._released_deferrals.append(syscall)
+
+    batch, cancelled = scheduler._take_released_deferrals()
+    assert not cancelled
+    assert batch == [syscall]
+    assert not context.has_timestamp("dispatch")
+
+    scheduler._execute_batch_syscalls(batch, scheduler.llm.execute_llm_syscalls, "LLM")
+    record = context.to_record()
+    assert record["timestamps"]["deferral_release"]["monotonic_offset_ms"] <= record["timestamps"]["dispatch"]["monotonic_offset_ms"]
+    assert record["timestamps"]["dispatch"]["monotonic_offset_ms"] <= record["timestamps"]["provider_request_start"]["monotonic_offset_ms"]
+
+
+@pytest.mark.parametrize("terminal_status, expected_code", [("timed_out", 504), ("cancelled", 503)])
+def test_terminal_request_while_held_is_not_dispatched(tmp_path, terminal_status, expected_code):
+    tracer = CASPInstrumentation(True, tmp_path / f"{terminal_status}.jsonl", run_id=terminal_status)
+    context, syscall, request_queue = make_request(tracer, "example/assistant_agent", 606, 16)
+    queue = Queue()
+    queue.put(request_queue.get_nowait())
+    llm = FakeLLM()
+    scheduler = make_scheduler(queue, deferral={
+        "enabled": True,
+        "agent_ids": ["example/assistant_agent"],
+        "hold_ms": 60,
+        "max_hold_ms": 100,
+    }, llm=llm)
+    run_scheduler_threads(scheduler)
+    try:
+        deadline = time.monotonic() + 1
+        while context._deferral_status != "held" and time.monotonic() < deadline:
+            time.sleep(0.002)
+        assert context._deferral_status == "held"
+        context.finish(error=f"mock request {terminal_status}", terminal_status=terminal_status)
+        wait_for([syscall.event])
+    finally:
+        stop_scheduler_threads(scheduler)
+
+    record = context.to_record()
+    assert llm.executed == []
+    assert record["execution_status"] == terminal_status
+    assert record["deferral_status"] == terminal_status
+    assert "dispatch" not in record["timestamps"]
+    assert syscall.response.status_code == expected_code
 
 
 def test_shutdown_cancels_a_held_request_and_wakes_waiter(tmp_path):
