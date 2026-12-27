@@ -128,3 +128,10 @@ agent_factory:
 server:
   host: "localhost"
   port: 8000
+
+# CASP runtime instrumentation is disabled by default. When enabled, traces
+# contain request lifecycle metadata only; prompts and model text are omitted.
+casp_instrumentation:
+  enabled: false
+  trace_path: "~/.local/share/aios/casp/execution-traces.jsonl"
+  run_id: null

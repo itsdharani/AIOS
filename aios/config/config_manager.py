@@ -40,10 +40,11 @@ class ConfigManager:
         Loads configuration from the default config.yaml file.
         """
         if not hasattr(self, 'config'):
-            # Configuration file should be at aios/config/config.yaml
-            self.config_path = os.path.join(
-                os.path.dirname(__file__),  # aios/config directory
-                'config.yaml'
+            # Keep the upstream default while allowing isolated experiment
+            # configs to be selected before runtime.launch is imported.
+            self.config_path = os.environ.get(
+                "AIOS_CONFIG_PATH",
+                os.path.join(os.path.dirname(__file__), "config.yaml"),
             )
             self.load_config()
 

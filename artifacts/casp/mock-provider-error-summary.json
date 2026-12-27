@@ -1,0 +1,123 @@
+{
+  "run_id": "mock-provider-error-95c682d6-c85b-4fa8-b3fd-e18c4f89bbde",
+  "scenario": "provider_error",
+  "mode": "all",
+  "provider": "mock",
+  "model": "mock/casp-deterministic-v1",
+  "observation_mode": "deterministic_mock",
+  "inference_requests_sent": 0,
+  "trace_path": "/home/dharani/imp/CASP/AIOS/artifacts/casp/mock-provider-error.jsonl",
+  "trace_record_count": 8,
+  "agent_groups": [
+    {
+      "group": "assistant_individual",
+      "submissions": [
+        {
+          "agent_id": "example/assistant_agent",
+          "execution_id": 849611,
+          "submit_time_utc": "2026-12-23T05:33:39.694904+00:00",
+          "result": {
+            "status": "completed",
+            "result": {
+              "agent_name": "example/assistant_agent",
+              "result": null,
+              "rounds": 1
+            },
+            "execution_id": 849611
+          }
+        }
+      ]
+    },
+    {
+      "group": "language_tutor_individual",
+      "submissions": [
+        {
+          "agent_id": "example/language_tutor",
+          "execution_id": 776302,
+          "submit_time_utc": "2026-12-23T05:33:40.749245+00:00",
+          "result": {
+            "status": "completed",
+            "result": {
+              "agent_name": "example/language_tutor",
+              "result": null,
+              "rounds": 3
+            },
+            "execution_id": 776302
+          }
+        }
+      ]
+    },
+    {
+      "group": "assistant_and_language_tutor_concurrent",
+      "submissions": [
+        {
+          "agent_id": "example/assistant_agent",
+          "execution_id": 245224,
+          "submit_time_utc": "2026-12-23T05:33:44.087998+00:00",
+          "result": {
+            "status": "completed",
+            "result": {
+              "agent_name": "example/assistant_agent",
+              "result": null,
+              "rounds": 1
+            },
+            "execution_id": 245224
+          }
+        },
+        {
+          "agent_id": "example/language_tutor",
+          "execution_id": 935531,
+          "submit_time_utc": "2026-12-23T05:33:44.093275+00:00",
+          "result": {
+            "status": "completed",
+            "result": {
+              "agent_name": "example/language_tutor",
+              "result": null,
+              "rounds": 3
+            },
+            "execution_id": 935531
+          }
+        }
+      ]
+    }
+  ],
+  "trace_status_counts": {
+    "failed": 8
+  },
+  "trace_metrics": {
+    "queue_wait_duration_ms": {
+      "count": 8,
+      "min_ms": 1015.218978,
+      "max_ms": 1096.91268,
+      "mean_ms": 1073.048776
+    },
+    "execution_duration_ms": {
+      "count": 8,
+      "min_ms": 5.678096,
+      "max_ms": 13.600947,
+      "mean_ms": 10.455136
+    },
+    "provider_duration_ms": {
+      "count": 8,
+      "min_ms": 0.052303,
+      "max_ms": 0.107123,
+      "mean_ms": 0.075443
+    }
+  },
+  "token_usage": {
+    "observed_trace_count": 0,
+    "input_tokens_total": 0,
+    "output_tokens_total": 0,
+    "token_usage_source": "mock_provider; synthetic estimates, not empirical provider usage"
+  },
+  "sanitized_errors": [
+    "deterministic mock provider failure"
+  ],
+  "limits": {
+    "max_output_tokens": 1000,
+    "provider_timeout_s": 60,
+    "provider_retries": 0
+  },
+  "limits_scope": "documented experiment caps; the mock boundary performs no external inference request",
+  "completed_at_utc": "2026-12-23T05:33:50.583251+00:00"
+}

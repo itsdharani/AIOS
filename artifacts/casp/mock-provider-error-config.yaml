@@ -1,0 +1,33 @@
+api_keys:
+  groq: ''
+  gemini: ''
+llms:
+  models:
+  - name: casp-deterministic-v1
+    backend: mock
+  router:
+    strategy: sequential
+  log_mode: console
+  use_context_manager: false
+memory:
+  log_mode: console
+  provider: in-house
+  auto_extract: false
+  auto_inject: false
+storage:
+  root_dir: /tmp/aios-casp-mock-storage-mock-provider-error-95c682d6-c85b-4fa8-b3fd-e18c4f89bbde
+  use_vector_db: false
+tool:
+  mcp_server_script_path: aios/tool/mcp_server.py
+scheduler:
+  log_mode: console
+agent_factory:
+  log_mode: console
+  max_workers: 4
+server:
+  host: 127.0.0.1
+  port: 8766
+casp_instrumentation:
+  enabled: true
+  trace_path: /home/dharani/imp/CASP/AIOS/artifacts/casp/mock-provider-error.jsonl
+  run_id: mock-provider-error-95c682d6-c85b-4fa8-b3fd-e18c4f89bbde

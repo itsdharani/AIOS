@@ -1,0 +1,33 @@
+api_keys:
+  groq: ''
+  gemini: ''
+llms:
+  models:
+  - name: casp-deterministic-v1
+    backend: mock
+  router:
+    strategy: sequential
+  log_mode: console
+  use_context_manager: false
+memory:
+  log_mode: console
+  provider: in-house
+  auto_extract: false
+  auto_inject: false
+storage:
+  root_dir: /tmp/aios-casp-mock-storage-mock-success-68f10b2f-10e1-40cc-a674-af3ca1858c29
+  use_vector_db: false
+tool:
+  mcp_server_script_path: aios/tool/mcp_server.py
+scheduler:
+  log_mode: console
+agent_factory:
+  log_mode: console
+  max_workers: 4
+server:
+  host: 127.0.0.1
+  port: 8765
+casp_instrumentation:
+  enabled: true
+  trace_path: /home/dharani/imp/CASP/AIOS/artifacts/casp/mock-success.jsonl
+  run_id: mock-success-68f10b2f-10e1-40cc-a674-af3ca1858c29

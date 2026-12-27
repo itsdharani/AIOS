@@ -21,6 +21,7 @@ from aios.hooks.stores._global import (
 )
 
 import threading
+import uuid
 
 from aios.hooks.types.llm import LLMRequestQueue
 from aios.hooks.types.memory import MemoryRequestQueue
@@ -31,6 +32,7 @@ from cerebrum.llm.apis import LLMQuery, LLMResponse
 from cerebrum.memory.apis import MemoryQuery, MemoryResponse
 from cerebrum.storage.apis import StorageQuery, StorageResponse
 from cerebrum.tool.apis import ToolQuery, ToolResponse
+from aios.casp_instrumentation import current_request_context, get_instrumentation
 
 logger = logging.getLogger(__name__)
 
@@ -110,6 +112,16 @@ class SyscallExecutor:
         with self.id_lock:
             self.id += 1
             syscall_id = self.id
+
+        trace_context = current_request_context()
+        if trace_context is None:
+            query_type = getattr(query, "query_class", type(query).__name__.replace("Query", "").lower())
+            trace_context = get_instrumentation().begin_request(
+                agent_execution_id=None,
+                agent_id=agent_name,
+                request_type=query_type,
+            )
+        trace_syscall_id = str(uuid.uuid4()) if trace_context is not None else None
         
         while True:
             # syscall = copy.deepcopy(syscall)
@@ -125,6 +137,9 @@ class SyscallExecutor:
             
             if not syscall.get_pid():
                 syscall.set_pid(syscall_id)
+            if trace_context is not None:
+                trace_context.attach_syscall(trace_syscall_id, syscall_id)
+                syscall.casp_trace_context = trace_context
 
             # Acceptance-time barrier stamping for memory writes.
             # The MemoryWriteBarrier (owned by MemoryManager) must
@@ -190,6 +205,8 @@ class SyscallExecutor:
             completed_response = syscall.get_response()
             
             if syscall.get_status() == "done":
+                if trace_context is not None:
+                    trace_context.finish(response=completed_response)
                 break
             
             # breakpoint()

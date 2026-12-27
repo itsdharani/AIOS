@@ -2,6 +2,7 @@
 # The file is used in the BaseLLM class and the RRScheduler class.
 
 from aios.context.base import BaseContextManager
+from aios.casp_instrumentation import call_provider
 
 from litellm import completion
 
@@ -111,7 +112,7 @@ class SimpleContextManager(BaseContextManager):
             if response_format and not stream:
                 kwargs["response_format"] = response_format
                 
-            return model_or_client.chat.completions.create(**kwargs)
+            return call_provider(model_or_client.chat.completions.create, **kwargs)
 
     def process_completion_streaming_response(
             self, 

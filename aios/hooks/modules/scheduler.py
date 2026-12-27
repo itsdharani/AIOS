@@ -196,6 +196,6 @@ def rr_scheduler_nonblock(params: SchedulerParams):
     # if params.tool_request_queue is None:
     #     params.tool_request_queue = ToolRequestQueue
     
-    scheduler = RRScheduler(**params.model_dump())
+    scheduler = RRScheduler(**params.model_dump(exclude={"request_deferral"}))
 
     return scheduler
