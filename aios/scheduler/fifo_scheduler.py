@@ -200,39 +200,80 @@ class FIFOScheduler(BaseScheduler):
         for syscall in batch:
             try:
                 trace_context = getattr(syscall, "casp_trace_context", None)
-                if deferral_enabled:
-                    # Use the same lock as stop(): a request is either
-                    # cancelled before dispatch or marked at the batch handoff.
-                    with self._deferral_condition:
-                        if not self.active or (
-                            trace_context is not None and not trace_context.mark_dispatch()
-                        ):
-                            cancelled.append(syscall)
-                            continue
-                elif trace_context is not None and not trace_context.mark_dispatch():
+                # Preparation may take time, and a request can become terminal
+                # while another item in the batch is being prepared. Prepare
+                # the syscall here, but defer its dispatch commit until every
+                # batch member has finished preparation.
+                if trace_context is not None and trace_context.terminal_snapshot()[0]:
                     cancelled.append(syscall)
                     continue
-                syscall.set_status("executing")
-                
-                logger.info(f"{syscall.agent_name} preparing batched {syscall_type} syscall.")
+                logger.info(f"{getattr(syscall, 'agent_name', 'unknown')} preparing batched {syscall_type} syscall.")
                 syscall.set_start_time(start_time)
+                syscall.set_status("executing")
                 prepared_batch.append(syscall)
             except Exception as e:
                 logger.error(f"Error preparing syscall {getattr(syscall, 'agent_name', 'unknown')} for batch execution: {str(e)}")
-                continue
+                cancelled.append(syscall)
 
-        for syscall in cancelled:
-            self._cancel_deferred_llm_request(syscall)
-        batch = prepared_batch
+        # Resolve terminal/preparation-failed requests before committing
+        # dispatch. Cleanup can wake agent threads, so check the remaining batch
+        # again after each cleanup pass before assigning dispatch timestamps.
+        while True:
+            for syscall in cancelled:
+                self._cancel_deferred_llm_request(syscall)
+            cancelled = []
+            terminal = [
+                syscall for syscall in prepared_batch
+                if (context := getattr(syscall, "casp_trace_context", None)) is not None
+                and context.terminal_snapshot()[0]
+            ]
+            if not terminal:
+                break
+            terminal_ids = {id(syscall) for syscall in terminal}
+            prepared_batch = [syscall for syscall in prepared_batch if id(syscall) not in terminal_ids]
+            cancelled = terminal
+
+        # Commit dispatch after all batch preparation and cancellation cleanup.
+        # A terminal context fails this atomic commit and is excluded below.
+        dispatchable = []
+        for syscall in prepared_batch:
+            trace_context = getattr(syscall, "casp_trace_context", None)
+            if deferral_enabled:
+                with self._deferral_condition:
+                    if not self.active:
+                        cancelled.append(syscall)
+                        continue
+                    if trace_context is not None and not trace_context.mark_dispatch():
+                        cancelled.append(syscall)
+                        continue
+            else:
+                if trace_context is not None and not trace_context.mark_dispatch():
+                    cancelled.append(syscall)
+                    continue
+            dispatchable.append(syscall)
+
+        # A request can become terminal while batch dispatch commits are being
+        # recorded. Finish those cancellations before adapter handoff, then
+        # filter any remaining request that became terminal during cleanup.
+        while True:
+            for syscall in cancelled:
+                self._cancel_deferred_llm_request(syscall)
+            cancelled = []
+            terminal = [
+                syscall for syscall in dispatchable
+                if (context := getattr(syscall, "casp_trace_context", None)) is not None
+                and context.terminal_snapshot()[0]
+            ]
+            if not terminal:
+                break
+            terminal_ids = {id(syscall) for syscall in terminal}
+            dispatchable = [syscall for syscall in dispatchable if id(syscall) not in terminal_ids]
+            cancelled = terminal
+
+        batch = dispatchable
         if not batch:
             logger.warning(f"Empty batch after preparation for {syscall_type}, skipping execution.")
             return
-
-        # self.logger.log(
-        #     f"Executing batch of {len(batch)} {syscall_type} syscalls.\n",
-        #     "executing_batch"
-        # )
-        logger.info(f"Executing batch of {len(batch)} {syscall_type} syscalls.")
 
         try:
             responses = executor(batch)

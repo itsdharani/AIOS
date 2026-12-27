@@ -193,6 +193,84 @@ def test_one_request_is_held_while_same_type_and_other_agent_progress(tmp_path):
     assert record["deferral_status"] == "released"
 
 
+@pytest.mark.parametrize("terminal_hook", ["set_start_time", "set_status"])
+def test_request_that_becomes_terminal_before_adapter_handoff_is_not_dispatched(tmp_path, terminal_hook):
+    tracer = CASPInstrumentation(
+        True, tmp_path / f"terminal-before-handoff-{terminal_hook}.jsonl",
+        run_id=f"terminal-before-handoff-{terminal_hook}",
+    )
+    context, syscall, _ = make_request(tracer, "example/assistant_agent", 808, 18)
+
+    def finish_before_handoff(_value):
+        context.finish(error="request timed out before adapter handoff", terminal_status="timed_out")
+
+    setattr(syscall, terminal_hook, finish_before_handoff)
+    scheduler = make_scheduler(Queue(), deferral={"enabled": False}, llm=FakeLLM())
+    handed_off = []
+    scheduler._execute_batch_syscalls(
+        [syscall], lambda batch: handed_off.extend(batch), "LLM"
+    )
+
+    record = context.to_record()
+    assert handed_off == []
+    assert record["execution_status"] == "timed_out"
+    assert "dispatch" not in record["timestamps"]
+    assert syscall.response.status_code == 504
+    assert syscall.event.is_set()
+
+
+def test_later_batch_preparation_cannot_dispatch_an_earlier_terminal_request(tmp_path):
+    tracer = CASPInstrumentation(True, tmp_path / "batch-preparation-race.jsonl", run_id="batch-preparation-race")
+    first_context, first_syscall, _ = make_request(tracer, "example/assistant_agent", 809, 19)
+    second_context, second_syscall, _ = make_request(tracer, "example/language_tutor", 810, 20)
+
+    def terminalize_first_during_second_preparation(_value):
+        first_context.finish(error="first request timed out before batch handoff", terminal_status="timed_out")
+
+    second_syscall.set_start_time = terminalize_first_during_second_preparation
+    scheduler = make_scheduler(Queue(), deferral={"enabled": False}, llm=FakeLLM())
+    handed_off = []
+    scheduler._execute_batch_syscalls(
+        [first_syscall, second_syscall], lambda batch: handed_off.extend(batch), "LLM"
+    )
+
+    assert handed_off == [second_syscall]
+    assert "dispatch" not in first_context.to_record()["timestamps"]
+    assert first_syscall.response.status_code == 504
+    assert first_syscall.event.is_set()
+    assert "dispatch" in second_context.to_record()["timestamps"]
+
+
+def test_cancellation_cleanup_finishes_before_dispatch_commit(tmp_path):
+    tracer = CASPInstrumentation(True, tmp_path / "cleanup-before-dispatch.jsonl", run_id="cleanup-before-dispatch")
+    first_context, first_syscall, _ = make_request(tracer, "example/assistant_agent", 811, 21)
+    second_context, second_syscall, _ = make_request(tracer, "example/language_tutor", 812, 22)
+
+    def terminalize_first_during_preparation(_value):
+        first_context.finish(error="first request timed out", terminal_status="timed_out")
+
+    first_syscall.set_start_time = terminalize_first_during_preparation
+    original_set_response = first_syscall.set_response
+
+    def terminalize_second_during_cancellation(_response):
+        second_context.finish(error="second request timed out before adapter handoff", terminal_status="timed_out")
+        original_set_response(_response)
+
+    first_syscall.set_response = terminalize_second_during_cancellation
+    scheduler = make_scheduler(Queue(), deferral={"enabled": False}, llm=FakeLLM())
+    handed_off = []
+    scheduler._execute_batch_syscalls(
+        [first_syscall, second_syscall], lambda batch: handed_off.extend(batch), "LLM"
+    )
+
+    assert handed_off == []
+    assert "dispatch" not in first_context.to_record()["timestamps"]
+    assert "dispatch" not in second_context.to_record()["timestamps"]
+    assert second_context.to_record()["execution_status"] == "timed_out"
+    assert second_syscall.response.status_code == 504
+    assert second_syscall.event.is_set()
+
+
 def test_immediate_nonselected_request_and_provider_failure_are_recorded(tmp_path):
     tracer = CASPInstrumentation(True, tmp_path / "failure.jsonl", run_id="failure")
     context, syscall, request_queue = make_request(tracer, "example/language_tutor", 404, 14)

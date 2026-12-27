@@ -1,23 +1,22 @@
 # CASP runtime instrumentation
 
-This document describes the opt-in runtime traces and offline experiments added
-to this AIOS checkout. The implementation measures the request path AIOS
-currently exposes. It does not add a scheduling policy.
+This document describes the opt-in runtime traces, deterministic mock path, and controlled request-deferral experiment in this AIOS fork. `FIFOScheduler` can hold selected eligible requests before adapter handoff when explicitly enabled; the change is a fixed experimental gate, not semantic flexibility prediction or carbon-aware scheduling. The implementation measures only the request path AIOS currently exposes.
 
 ## Inputs and scope
 
 The design was checked against these files in the adjacent Capstone repository:
 
-* `../../Capstone/CASP_LITERATURE_SURVEY.md` defines the corrected research
+* [CASP_LITERATURE_SURVEY.md](https://github.com/itsdharani/Capstone_Dataset/blob/master/CASP_LITERATURE_SURVEY.md) defines the corrected research
   question, prior-work overlap, and hypotheses that remain unverified.
-* `../../Capstone/CASP_IMPLEMENTATION_PLAN.md` documents implementation boundaries,
+* [CASP_IMPLEMENTATION_PLAN.md](https://github.com/itsdharani/Capstone_Dataset/blob/master/CASP_IMPLEMENTATION_PLAN.md) documents implementation boundaries,
   proposed semantic mapping, evaluation protocol, and current status.
-* `../../Capstone/casp-agent-lab/docs/DATASET_SCHEMA.md` defines run-relative
+* [DATASET_SCHEMA.md](https://github.com/itsdharani/Capstone_Dataset/blob/master/casp-agent-lab/docs/DATASET_SCHEMA.md) defines run-relative
   monotonic millisecond timings and separates operational attempts from
   semantic task records.
-* `../../Capstone/casp-agent-lab/docs/ARCHITECTURE.md`,
-  `AIOS_COMPATIBILITY.md`, and `AIOS_AGENT_EXECUTION.md` document the target
-  runtime path and known source/SDK behavior.
+* [ARCHITECTURE.md](https://github.com/itsdharani/Capstone_Dataset/blob/master/casp-agent-lab/docs/ARCHITECTURE.md),
+  [AIOS_COMPATIBILITY.md](https://github.com/itsdharani/Capstone_Dataset/blob/master/casp-agent-lab/docs/AIOS_COMPATIBILITY.md),
+  and [AIOS_AGENT_EXECUTION.md](https://github.com/itsdharani/Capstone_Dataset/blob/master/casp-agent-lab/docs/AIOS_AGENT_EXECUTION.md)
+  document the target runtime path and known source/SDK behavior.
 
 AIOS exposes request and syscall lifecycle, but it does not expose a semantic
 subtask graph, dependency edges, task deadlines, flexibility labels, future
@@ -39,6 +38,7 @@ fields.
 | Added `AIOS_CONFIG_PATH` support to `aios/config/config_manager.py` and disabled-by-default `casp_instrumentation` config in `aios/config/config.yaml.example`. | The runner needs an isolated configuration without rewriting the developer's ignored runtime configuration. | Mutating the normal config risks credentials and unrelated settings. | Runner starts from its generated, mode-0600 config; default instrumentation remains disabled. |
 | Made `LLMAdapter._handle_completion_error()` tolerate LiteLLM releases without `litellm.exceptions.NotFound`; `TraceContext.finish()` preserves a provider-boundary error already recorded. | The installed LiteLLM has no `NotFound` attribute. Its absence raised a second `AttributeError`, masking the mock's actual provider failure. | A mock-only exception subclass would hide this installed-version compatibility defect. | Re-run failure traces retain the deterministic mock provider error; targeted tests assert wrapper errors do not replace it. |
 | Move the queue insertion mark to immediately before `Queue.put()` in `addMessage()`. | Marking after `put()` allowed the awakened FIFO thread to mark dispatch first, creating a negative or reversed queue interval. | Marking after `put()` is closer to physical insertion but has a consumer race. Reimplementing `Queue.put()` using private queue internals would be brittle. | Deterministic timestamp-order test and end-to-end positive queue waits. The timestamp is at the enqueue call boundary, immediately before insertion. |
+| Add a terminal-state check at the final FIFO batch handoff. `FIFOScheduler._execute_batch_syscalls()` prepares every batch member, resolves terminal requests, and rechecks any requests made terminal during cancellation cleanup before dispatch commit. | A request could time out/cancel during batch preparation, or cancellation cleanup could wake an agent and terminalize another prepared request, before adapter handoff. | Checking only when dequeued leaves a batch-preparation race. Resolving cleanup before the final commit and rechecking the remaining batch excludes terminal requests without holding the scheduler lock during provider execution. | Regressions terminalize a request in its own preparation, while a later batch member is prepared, at the last status update, and while a prior terminal request is cleaned up; terminal requests are excluded and retain timeout status 504. |
 
 Instrumentation disabled is a pass-through. `begin_request()` returns no
 context, queue and scheduler hooks see no context, and the agent transport does
@@ -59,8 +59,12 @@ flowchart LR
     Query --> Executor[SyscallExecutor._execute_syscall]
     Executor --> Queue[global LLM Queue / addMessage]
     Queue --> FIFO[FIFOScheduler.process_llm_requests]
-    FIFO --> Dispatch[FIFOScheduler._execute_batch_syscalls]
-    Dispatch --> Adapter[LLMAdapter.execute_llm_syscalls]
+    FIFO --> Select{RequestDeferralPolicy enabled and selected?}
+    Select -->|no| Batch[Prepare ordinary FIFO batch]
+    Select -->|yes| Heap[Monotonic deferral heap / timer worker]
+    Heap -->|release| Batch
+    Batch --> Handoff[Terminal recheck and dispatch commit]
+    Handoff --> Adapter[LLMAdapter.execute_llm_syscalls]
     Adapter --> Single[LLMAdapter.execute_llm_syscall]
     Single --> Provider[LiteLLM or OpenAI provider boundary]
     Query -. request context .-> Trace[CASP TraceContext]
@@ -92,6 +96,7 @@ sequenceDiagram
     participant S as SyscallExecutor
     participant Q as LLM request Queue
     participant X as FIFOScheduler
+    participant D as Deferral timer worker
     participant L as LLMAdapter
     participant P as LiteLLM completion boundary
     participant T as TraceContext / JSONL
@@ -106,7 +111,12 @@ sequenceDiagram
     S->>Q: addMessage(syscall)
     Q->>T: queue insertion boundary
     X->>Q: dequeue in existing FIFO batch loop
-    X->>T: mark dispatch
+    opt request selected for bounded pre-dispatch hold
+        X->>D: retain eligible syscall until monotonic deadline
+        D-->>X: release into next FIFO batch
+    end
+    X->>X: prepare batch and recheck terminal contexts
+    X->>T: commit dispatch at final pre-adapter boundary
     X->>L: execute_llm_syscalls(batch)
     L->>L: bind provider/model context
     L->>P: completion(...)
@@ -138,18 +148,25 @@ flowchart TD
     QL[LLM Queue] --> Poll[process_llm_requests]
     Poll --> Sleep[existing batch_interval: 1.0 s default]
     Sleep --> Drain[drain available FIFO messages]
-    Drain --> Batch[_execute_batch_syscalls]
-    Batch --> Adapter[LLMAdapter.execute_llm_syscalls]
+    Drain --> Select{opt-in selector matches?}
+    Select -->|no| Batch[prepare FIFO batch]
+    Select -->|yes| Hold[monotonic timer heap]
+    Hold -->|release| Batch
+    Batch --> Commit[terminal check and dispatch commit]
+    Commit --> Adapter[LLMAdapter.execute_llm_syscalls]
     QM[Memory Queue] --> M[process_memory_requests -> _execute_syscall]
     QS[Storage Queue] --> S[process_storage_requests -> _execute_syscall]
     QT[Tool Queue] --> T[process_tool_requests -> _execute_syscall]
 ```
 
-The CASP hook records dispatch as `_execute_syscall()` begins or as each member
-of a batch is marked executing. It does not affect dequeue order, `sleep()`,
-batch composition, worker parallelism or dispatch choice. The observed queue
-wait is `dispatch - queue_insertion`; the runtime's existing 1 second LLM poll
-interval is visible as roughly one second of wait in the mock runs. Other
+For ordinary non-LLM syscalls, dispatch is recorded as `_execute_syscall()`
+begins. For LLM batches, `FIFOScheduler._execute_batch_syscalls()` prepares
+every member, then checks terminal state and commits dispatch at the final
+pre-adapter boundary. The opt-in timer uses a monotonic deadline and does not
+sleep in the FIFO thread. With the feature disabled, requests retain FIFO order
+and existing batch composition. Worker parallelism and model routing do not
+change. Queue wait is `dispatch - queue_insertion`; the existing one-second LLM
+poll interval appears as roughly one second of wait in local mock runs. Other
 durations are `request_completion - dispatch`,
 `provider_request_completion - provider_request_start`, and
 `dispatch - request_arrival`, all computed from monotonic nanoseconds. UTC
@@ -157,8 +174,7 @@ timestamps are included for human inspection, not duration arithmetic.
 
 ## Trace format and dataset compatibility
 
-Each JSONL line is one completed AIOS `/query` request, with
-`trace_schema_version: "1.0"`. Timestamps are UTC ISO 8601 and also monotonic
+Each JSONL line records one terminal AIOS `/query` request. Initial instrumentation artifacts use trace schema `1.0`; the request-deferral lifecycle extends the schema to `1.1` with eligibility, deferral, release/cancel, and dispatch fields. Timestamps are UTC ISO 8601 and also monotonic
 millisecond offsets from the instrumentation instance's run origin. Duration
 fields are fractional milliseconds. The trace writer uses a process-wide lock,
 appends one compact JSON object per line, and flushes after each write.
@@ -188,29 +204,35 @@ mapping; this instrumentation creates no such mapping.
 ## Reproducing the offline experiment
 
 Environment and dependency setup remain in the separate Capstone repository at
-`../../Capstone/casp-agent-lab/docs/AIOS_RUNTIME_SETUP.md` and
-`AIOS_RUNTIME_REQUIREMENTS.lock`. The AIOS checkout's test-only addition is
+[AIOS_RUNTIME_SETUP.md](https://github.com/itsdharani/Capstone_Dataset/blob/master/casp-agent-lab/docs/AIOS_RUNTIME_SETUP.md)
+and [AIOS_RUNTIME_REQUIREMENTS.lock](https://github.com/itsdharani/Capstone_Dataset/blob/master/casp-agent-lab/docs/AIOS_RUNTIME_REQUIREMENTS.lock).
+The AIOS checkout's test-only addition is
 `requirements-casp-test.txt` (`pytest==9.2.0`). The runtime uses the previously
 prepared Python 3.11 environment outside Git. No venv or provider key is stored
 in either repository.
 
-The observed versions for this run were CPython 3.11.14, AIOS source baseline
-`292d98f78c835499df18cdb6de6325bba1895862` (the current branch adds the
-uncommitted source changes described here), Cerebrum `aios-agent-sdk==0.0.3`
+The pinned environment is CPython 3.11.14, and the current branch is
+`casp/native-request-deferral`. Its source history is based on
+`292d98f78c835499df18cdb6de6325bba1895862` and includes signed runtime
+instrumentation and request-deferral commits; `casp/runtime-instrumentation`
+is an ancestor. No working-tree changes are needed to reproduce the offline
+tests. Cerebrum `aios-agent-sdk==0.0.3`
 from commit `ab7e434aa9cf3109ffd819779c06c08569218c71`, LiteLLM 1.114.2,
 FastAPI 0.168.4, OpenAI Python SDK 3.74.1, and pytest 9.2.0. The Cerebrum
 revision and dependency pins are recorded in
-`../../Capstone/casp-agent-lab/docs/AIOS_RUNTIME_REQUIREMENTS.lock`. No dependency
+[AIOS_RUNTIME_REQUIREMENTS.lock](https://github.com/itsdharani/Capstone_Dataset/blob/master/casp-agent-lab/docs/AIOS_RUNTIME_REQUIREMENTS.lock). No dependency
 was added to the runtime beyond those pins; pytest is the only new test
 requirement.
 
 From the AIOS repository root:
 
 ```bash
-/home/dharani/.cache/casp/aios-py311/bin/python -m pip check
-/home/dharani/.cache/casp/aios-py311/bin/python -m pytest -q tests/test_casp_instrumentation.py
-/home/dharani/.cache/casp/aios-py311/bin/python scripts/casp_experiment_runner.py \
-  --scenario all --mode all
+AIOS_PYTHON="${CASP_AIOS_PYTHON:-$HOME/.cache/casp/aios-py311/bin/python}"
+"$AIOS_PYTHON" -m pip check
+AIOS_CONFIG_PATH=tests/casp_test_config.yaml "$AIOS_PYTHON" -m pytest -q \
+  tests/test_casp_request_deferral.py tests/test_casp_instrumentation.py
+AIOS_CONFIG_PATH=tests/casp_test_config.yaml "$AIOS_PYTHON" -m pytest --collect-only -q
+"$AIOS_PYTHON" scripts/casp_experiment_runner.py --scenario all --mode all
 ```
 
 The runner uses only the locally cached `example/assistant_agent` 0.0.1 and
@@ -225,12 +247,18 @@ standard artifact names. `--scenario success|provider_error` and
 
 ## Verification and preserved artifacts
 
-The source changes are on the dedicated branch
-`casp/runtime-instrumentation`. The focused test suite covers trace
-completeness, timestamp ordering, queue calculation, concurrent same-name
-request correlation, provider failure, disabled behavior and credential
-redaction. The end-to-end runner exercises both existing agents individually
-and concurrently in successful and provider-error scenarios.
+The source changes are on `casp/native-request-deferral`. The focused AIOS
+deferral/instrumentation suite passes 27 tests; an additional offline set of
+29 existing memory, write-barrier and mock-registration tests passes, and full
+collection reports 340 tests with zero collection errors. The complete AIOS
+suite was not run because several existing cases require live provider or
+external service processes. Focused regressions cover trace completeness,
+timestamp ordering, queue calculation, concurrent same-name request
+correlation, terminal-before-handoff behavior including cancellation cleanup,
+provider failure, disabled
+behavior, shutdown and credential redaction. The end-to-end mock runner
+exercises both existing agents individually and concurrently in successful
+and provider-error scenarios.
 
 Generated artifacts are stored in `artifacts/casp/`, outside temporary
 directories:
@@ -280,21 +308,22 @@ availability or rate-limit experiment.
 ## Provider and scheduler integration points
 
 Provider configuration stays in the existing `llms.models`/`LLMConfig`
-contract. `LLMAdapter` already routes string model identifiers through
-LiteLLM; the CASP wrapper records the configured backend and model at that
-boundary. This supports retaining Gemini configuration, selecting Groq after
-separate validation, and a later Ollama/LiteLLM model route without changing
-the scheduler. Gemini and Groq validation remain pending; this implementation
-does not contact either service. Ollama was not exercised. A local Hugging Face
-`HfLocalBackend.generate()` call is not a LiteLLM completion and does not
-currently get provider-boundary timestamps.
+contract. `LLMAdapter` routes string model identifiers through LiteLLM; the
+CASP wrapper records backend and model at that boundary. Native AIOS previously
+completed an approved Groq experiment with `openai/gpt-oss-120b`; current
+account entitlement and quota are not implied by that historical run. Gemini
+configuration remains compatible but was not live-validated in this work.
+Ollama was not exercised. A local Hugging Face `HfLocalBackend.generate()`
+call is not a LiteLLM completion and does not currently get provider-boundary
+timestamps.
 
-Potential later integration points are `FIFOScheduler._execute_batch_syscalls`
-for observed dispatch, `LLMAdapter.execute_llm_syscall` for model selection
-and provider outcome, and the request/syscall context for any future semantic
-mapping. A scheduling policy should consume only signals that have been
-observed or supplied by a separate task/workflow source. No carbon-aware
-policy, flexibility classifier or task-label generation is included here.
+The experimental `FIFOScheduler._execute_batch_syscalls()` gate is now
+implemented and tested. Future integration still needs an explicit semantic
+task mapping and independently supplied workflow/deadline state; it must not
+infer them from request IDs. A later scheduling policy should consume only
+signals observed at its decision point. No classifier, semantic flexibility
+rule, carbon-aware policy, task-label generation, or energy measurement is
+implemented.
 
 ## Troubleshooting and known limitations
 
@@ -322,5 +351,7 @@ policy, flexibility classifier or task-label generation is included here.
   Inspect each trace's `execution_status` and `error` for provider outcome.
 * Traces are flushed locally, but abrupt process termination before the
   request finishes may leave no terminal JSONL record for that request.
-* Gemini/Groq account validation, paid provider behavior, and Ollama execution
-  are unresolved and were not needed for offline verification.
+* The historical approved Groq experiment is documented in the Capstone
+  research record; account quota and current access remain unverified. Gemini
+  compatibility is preserved but has not been live-validated here. Ollama has
+  not been exercised, and no energy/carbon behavior is measured.
