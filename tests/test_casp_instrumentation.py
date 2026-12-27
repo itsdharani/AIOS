@@ -217,6 +217,8 @@ def test_provider_failure_is_recorded_without_retry_or_secret_leak(tmp_path):
     assert "wrapped adapter error" not in record["error"]
     assert fake_groq_key not in record["error"]
     assert "[REDACTED]" in record["error"]
+    org_id = "org_" + "a" * 24
+    assert org_id not in sanitize_error("rate limit in organization " + org_id)
 
 
 def test_instrumentation_disabled_writes_no_trace(tmp_path):

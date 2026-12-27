@@ -249,6 +249,10 @@ def initialize_scheduler(components: dict, scheduler_config: dict) -> Any:
         llms_config = config.get_llms_config()
         use_context = llms_config.get("use_context_manager", False)
 
+        request_deferral = scheduler_config.get("request_deferral") or {}
+        if use_context and request_deferral.get("enabled"):
+            raise ValueError("Controlled request deferral is supported only by the native FIFO scheduler.")
+
         # Check if trying to use FIFO scheduler with context management
         # if use_context and isinstance(scheduler_config.get("scheduler_type"), str) and scheduler_config.get("scheduler_type").lower() == "fifo":
         #     raise ValueError("FIFO scheduler cannot be used with context management enabled. Please either disable context management or use Round Robin scheduler.")
@@ -277,6 +281,7 @@ def initialize_scheduler(components: dict, scheduler_config: dict) -> Any:
                 get_memory_syscall=None,
                 get_storage_syscall=None,
                 get_tool_syscall=None,
+                request_deferral=scheduler_config.get("request_deferral"),
             )
         scheduler.start()
         print("✅ Scheduler initialized and started")

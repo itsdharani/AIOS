@@ -25,4 +25,5 @@ class SchedulerParams(BaseModel):
     get_memory_syscall: MemoryRequestQueueGetMessage | None
     get_storage_syscall: StorageRequestQueueGetMessage | None
     get_tool_syscall: ToolRequestQueueGetMessage | None
-    
+    request_deferral: dict[str, Any] | None = None
+

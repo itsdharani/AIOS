@@ -20,15 +20,30 @@ from aios.tool.manager import ToolManager
 from .base import BaseScheduler
 
 from queue import Empty
+from collections import deque
+from dataclasses import dataclass, field
+import heapq
+import itertools
 
 import traceback
 import time
 import logging
+import threading
 from typing import Optional, Any, Dict, List
+from cerebrum.llm.apis import LLMResponse
+
+from .request_deferral import RequestDeferralPolicy
 
 # Configure logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger(__name__)
+
+
+@dataclass(order=True)
+class _DeferredLLMRequest:
+    release_at_ns: int
+    sequence: int
+    syscall: Any = field(compare=False)
 
 class FIFOScheduler(BaseScheduler):
     """
@@ -68,6 +83,7 @@ class FIFOScheduler(BaseScheduler):
         get_storage_syscall: StorageRequestQueueGetMessage,
         get_tool_syscall: ToolRequestQueueGetMessage,
         batch_interval: float = 1.0,
+        request_deferral: Optional[Dict[str, Any]] = None,
     ):
         """
         Initialize the FIFO Scheduler.
@@ -96,6 +112,11 @@ class FIFOScheduler(BaseScheduler):
             get_tool_syscall,
         )
         self.batch_interval = batch_interval
+        self.request_deferral = RequestDeferralPolicy(request_deferral)
+        self._deferral_condition = threading.Condition()
+        self._deferral_heap: list[_DeferredLLMRequest] = []
+        self._released_deferrals = deque()
+        self._deferral_sequence = itertools.count()
         
     def _execute_syscall(
         self, 
@@ -225,20 +246,131 @@ class FIFOScheduler(BaseScheduler):
         """
         while self.active:
             time.sleep(self.batch_interval)
+            if self.request_deferral.enabled and not self.active:
+                break
 
-            batch = []
+            if self.request_deferral.enabled:
+                batch, cancelled = self._take_released_deferrals()
+                for syscall in cancelled:
+                    self._cancel_deferred_llm_request(syscall)
+            else:
+                batch = []
             while True:
                 try:
                     llm_syscall = self.get_llm_syscall()
                     # Add logging here: print(f"Retrieved syscall: {llm_syscall.pid}, Queue size now: {self.llm_queue.qsize()}")
-                    batch.append(llm_syscall)
+                    trace_context = getattr(llm_syscall, "casp_trace_context", None)
+                    if trace_context is not None:
+                        trace_context.mark_eligible()
+                    selection = self.request_deferral.select(llm_syscall)
+                    if selection is None:
+                        batch.append(llm_syscall)
+                    else:
+                        hold_ms, selector = selection
+                        self._hold_llm_request(llm_syscall, hold_ms, selector)
                 except Empty:
                     # This is the expected way to finish collecting the batch
                     # print(f"Queue empty, finishing batch collection with {len(batch)} items.")
                     break
 
+            if self.request_deferral.enabled and not self.active:
+                # Requests whose dispatch has not been committed must not be
+                # stranded in the scheduler's local batch during shutdown.
+                ready, pending = [], []
+                for syscall in batch:
+                    context = getattr(syscall, "casp_trace_context", None)
+                    (ready if context is not None and context.has_timestamp("dispatch") else pending).append(syscall)
+                batch = ready
+                for syscall in pending:
+                    self._cancel_deferred_llm_request(syscall)
+
             if batch:
                 self._execute_batch_syscalls(batch, self.llm.execute_llm_syscalls, "LLM")
+
+    def _hold_llm_request(self, syscall: Any, hold_ms: float, selector: str) -> None:
+        context = getattr(syscall, "casp_trace_context", None)
+        if context is None:
+            return
+        cancel_now = False
+        with self._deferral_condition:
+            if not self.active:
+                cancel_now = True
+            else:
+                context.begin_deferral(hold_ms, selector)
+                item = _DeferredLLMRequest(
+                    release_at_ns=time.monotonic_ns() + int(hold_ms * 1_000_000),
+                    sequence=next(self._deferral_sequence),
+                    syscall=syscall,
+                )
+                heapq.heappush(self._deferral_heap, item)
+                self._deferral_condition.notify_all()
+        if cancel_now:
+            self._cancel_deferred_llm_request(syscall)
+
+    def _take_released_deferrals(self) -> tuple[list[Any], list[Any]]:
+        with self._deferral_condition:
+            batch = list(self._released_deferrals)
+            self._released_deferrals.clear()
+            if self.active:
+                # Committing dispatch while holding the same lock used by
+                # stop() makes shutdown either cancel a queued request or
+                # observe it as already dispatched; no request is lost in
+                # the handoff window.
+                for syscall in batch:
+                    context = getattr(syscall, "casp_trace_context", None)
+                    if context is not None:
+                        context.mark_dispatch()
+                return batch, []
+            return [], batch
+
+    def process_deferred_llm_requests(self) -> None:
+        """Release due holds on a timer thread without blocking FIFO batching."""
+        cancelled = []
+        while True:
+            with self._deferral_condition:
+                while self.active and not self._deferral_heap:
+                    self._deferral_condition.wait()
+                if not self.active:
+                    cancelled = [item.syscall for item in self._deferral_heap]
+                    cancelled.extend(self._released_deferrals)
+                    self._deferral_heap.clear()
+                    self._released_deferrals.clear()
+                    break
+                item = self._deferral_heap[0]
+                remaining_ns = item.release_at_ns - time.monotonic_ns()
+                if remaining_ns > 0:
+                    self._deferral_condition.wait(remaining_ns / 1_000_000_000)
+                    continue
+                heapq.heappop(self._deferral_heap)
+                context = getattr(item.syscall, "casp_trace_context", None)
+                if context is not None:
+                    context.release_deferral()
+                self._released_deferrals.append(item.syscall)
+
+        for syscall in cancelled:
+            self._cancel_deferred_llm_request(syscall)
+
+    @staticmethod
+    def _cancel_deferred_llm_request(syscall: Any) -> None:
+        """Wake an agent whose not-yet-dispatched request is cancelled at shutdown."""
+        context = getattr(syscall, "casp_trace_context", None)
+        if context is not None:
+            context.finish(
+                error="LLM request cancelled because AIOS scheduler shut down before dispatch.",
+                terminal_status="cancelled",
+            )
+        try:
+            syscall.set_response(LLMResponse(
+                response_message=None,
+                error="LLM request cancelled because AIOS scheduler shut down before dispatch.",
+                finished=True,
+                status_code=503,
+            ))
+            syscall.set_status("done")
+            syscall.set_end_time(time.time())
+            syscall.event.set()
+        except Exception:
+            logger.exception("Could not notify a cancelled deferred LLM syscall")
 
     def process_memory_requests(self) -> None:
         """
@@ -331,12 +463,15 @@ class FIFOScheduler(BaseScheduler):
             ```
         """
         self.active = True
-        self.start_processing_threads([
+        processors = [
             self.process_llm_requests,
             self.process_memory_requests,
             self.process_storage_requests,
-            self.process_tool_requests
-        ])
+            self.process_tool_requests,
+        ]
+        if self.request_deferral.enabled:
+            processors.append(self.process_deferred_llm_requests)
+        self.start_processing_threads(processors)
 
     def stop(self) -> None:
         """
@@ -348,5 +483,7 @@ class FIFOScheduler(BaseScheduler):
             # Stops all processing threads gracefully
             ```
         """
-        self.active = False
+        with self._deferral_condition:
+            self.active = False
+            self._deferral_condition.notify_all()
         self.stop_processing_threads()

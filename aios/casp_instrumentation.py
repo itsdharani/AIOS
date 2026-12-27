@@ -51,6 +51,7 @@ def sanitize_error(error: BaseException | str | None) -> str | None:
         (r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;]+", r"\1[REDACTED]"),
         (r"(?i)(api[_ -]?key|access[_ -]?token|secret|password)\s*[:=]\s*['\"]?[^\s,'\"]+", r"\1=[REDACTED]"),
         (r"\b(?:gsk_[A-Za-z0-9_-]{12,}|sk-[A-Za-z0-9_-]{12,}|AIza[A-Za-z0-9_-]{20,})\b", "[REDACTED]"),
+        (r"\borg_[A-Za-z0-9_-]{12,}\b", "[REDACTED_ORG_ID]"),
         (r"\bBearer\s+[^\s,;]+", "Bearer [REDACTED]"),
     )
     for pattern, replacement in substitutions:
@@ -90,6 +91,9 @@ class TraceContext:
         self._finished = False
         self._status = "active"
         self._error: str | None = None
+        self._assigned_deferral_duration_ms: float | None = None
+        self._deferral_selector: str | None = None
+        self._deferral_status = "not_deferred"
         self._timestamps: dict[str, tuple[int, str]] = {
             "request_arrival": (clock_ns(), wall_clock())
         }
@@ -112,8 +116,32 @@ class TraceContext:
     def mark_queue_inserted(self) -> None:
         self._mark("queue_insertion")
 
+    def mark_eligible(self) -> None:
+        """Mark the time the FIFO scheduler first removes this request."""
+        self._mark("eligibility")
+
+    def begin_deferral(self, assigned_duration_ms: float, selector: str) -> None:
+        with self._lock:
+            if self._finished or self._deferral_status != "not_deferred":
+                return
+            self._timestamps.setdefault("deferral_start", (self._clock_ns(), self._wall_clock()))
+            self._assigned_deferral_duration_ms = float(assigned_duration_ms)
+            self._deferral_selector = selector
+            self._deferral_status = "held"
+
+    def release_deferral(self) -> None:
+        with self._lock:
+            if self._deferral_status != "held":
+                return
+            self._timestamps.setdefault("deferral_release", (self._clock_ns(), self._wall_clock()))
+            self._deferral_status = "released"
+
     def mark_dispatch(self) -> None:
         self._mark("dispatch")
+
+    def has_timestamp(self, name: str) -> bool:
+        with self._lock:
+            return name in self._timestamps
 
     def set_provider(self, provider: str | None, model: str | None) -> None:
         with self._lock:
@@ -150,15 +178,30 @@ class TraceContext:
                 return value
         return None
 
-    def finish(self, response: Any = None, error: BaseException | str | None = None) -> None:
+    def finish(
+        self,
+        response: Any = None,
+        error: BaseException | str | None = None,
+        *,
+        terminal_status: str | None = None,
+    ) -> None:
         with self._lock:
             if self._finished:
                 return
+            if terminal_status in {"cancelled", "timed_out"} and self._deferral_status == "held":
+                self._timestamps.setdefault(
+                    "deferral_cancelled", (self._clock_ns(), self._wall_clock())
+                )
             self._timestamps.setdefault("request_completion", (self._clock_ns(), self._wall_clock()))
             response_error = getattr(response, "error", None)
             if response_error is None and isinstance(response, dict):
                 response_error = response.get("error")
-            if error is not None:
+            if terminal_status in {"cancelled", "timed_out"}:
+                self._status = terminal_status
+                self._error = sanitize_error(error) if error is not None else None
+                if self._deferral_status == "held":
+                    self._deferral_status = terminal_status
+            elif error is not None:
                 self._status = "failed"
                 self._error = sanitize_error(error)
             elif response_error and self._status != "failed":
@@ -179,9 +222,25 @@ class TraceContext:
                 for name, (mono, wall) in self._timestamps.items()
             }
             mono = {name: pair[0] for name, pair in self._timestamps.items()}
-            queue_wait = (
-                round((mono["dispatch"] - mono["queue_insertion"]) / 1_000_000, 6)
-                if "dispatch" in mono and "queue_insertion" in mono else None
+            hold_end = (
+                "deferral_release" if "deferral_release" in mono else
+                "deferral_cancelled" if "deferral_cancelled" in mono else None
+            )
+            hold_ns = (
+                max(0, mono[hold_end] - mono["deferral_start"])
+                if "deferral_start" in mono and hold_end is not None else None
+            )
+            queue_wait = None
+            if "dispatch" in mono and "queue_insertion" in mono:
+                queue_ns = mono["dispatch"] - mono["queue_insertion"]
+                queue_wait = round(max(0, queue_ns - (hold_ns or 0)) / 1_000_000, 6)
+            pre_eligibility_wait = (
+                round((mono["eligibility"] - mono["queue_insertion"]) / 1_000_000, 6)
+                if "eligibility" in mono and "queue_insertion" in mono else None
+            )
+            post_release_wait = (
+                round((mono["dispatch"] - mono["deferral_release"]) / 1_000_000, 6)
+                if "dispatch" in mono and "deferral_release" in mono else None
             )
             arrival_to_dispatch = (
                 round((mono["dispatch"] - mono["request_arrival"]) / 1_000_000, 6)
@@ -214,7 +273,7 @@ class TraceContext:
             if self.token_usage_source is not None:
                 observed.extend(("token_usage", "token_usage_source"))
             return {
-                "trace_schema_version": "1.0",
+                "trace_schema_version": "1.1",
                 "run_id": self.run_id,
                 "clock_origin": {
                     "wall_time_utc": self.origin_wall_time_utc,
@@ -230,6 +289,13 @@ class TraceContext:
                 "model": self.model,
                 "timestamps": timestamps,
                 "queue_wait_duration_ms": queue_wait,
+                "pre_eligibility_queue_wait_duration_ms": pre_eligibility_wait,
+                "post_release_queue_wait_duration_ms": post_release_wait,
+                "assigned_deferral_duration_ms": self._assigned_deferral_duration_ms,
+                "actual_deferral_duration_ms": (round(hold_ns / 1_000_000, 6)
+                                                 if hold_ns is not None else None),
+                "deferral_selector": self._deferral_selector,
+                "deferral_status": self._deferral_status,
                 "arrival_to_dispatch_duration_ms": arrival_to_dispatch,
                 "execution_duration_ms": execution_duration,
                 "request_duration_ms": request_duration,
