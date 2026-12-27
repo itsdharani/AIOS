@@ -40,7 +40,7 @@ def useFactory(
         Returns:
             int: A unique process ID for the submitted agent.
         """
-        def run_agent(agent_name: str, task, execution_id: int):
+        def run_agent(agent_name: str, task, execution_id: int, casp_context: dict | None):
             # is_local = False
 
             # if agent_name.count('/') >= 3:
@@ -66,7 +66,7 @@ def useFactory(
 
             # agent.send_request = send_request
 
-            with bind_agent_execution(execution_id):
+            with bind_agent_execution(execution_id, casp_context):
                 return agent.run(task)
         
         # print(declaration_params.agent_name, declaration_params.task_input)
@@ -84,6 +84,7 @@ def useFactory(
             declaration_params.agent_name,
             declaration_params.task_input,
             process_id,
+            declaration_params.casp_context,
         )
 
         ProcessStore.addProcess(_submitted_agent, process_id)

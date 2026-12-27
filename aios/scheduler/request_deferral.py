@@ -32,12 +32,17 @@ class RequestDeferralPolicy:
         self.agent_execution_ids = self._integer_set(
             config.get("agent_execution_ids", []), "agent_execution_ids"
         )
+        self.semantic_subtask_ids = self._string_set(
+            config.get("semantic_subtask_ids", []), "semantic_subtask_ids"
+        )
         self._consumed: dict[tuple[str, Any], int] = {}
         self._lock = threading.Lock()
         if not self.enabled:
             return
-        if not self.agent_ids and not self.agent_execution_ids:
-            raise ValueError("enabled request deferral requires agent_ids or agent_execution_ids")
+        if not self.agent_ids and not self.agent_execution_ids and not self.semantic_subtask_ids:
+            raise ValueError(
+                "enabled request deferral requires agent_ids, agent_execution_ids, or semantic_subtask_ids"
+            )
         if (isinstance(self.hold_ms, bool) or not isinstance(self.hold_ms, (int, float))
                 or not math.isfinite(self.hold_ms) or not 0 < self.hold_ms <= self.MAX_HOLD_MS):
             raise ValueError(f"hold_ms must be finite and within (0, {self.MAX_HOLD_MS}] ")
@@ -76,6 +81,9 @@ class RequestDeferralPolicy:
         if context is None:
             return None
         candidates = []
+        semantic_subtask_id = getattr(context, "semantic_subtask_id", None)
+        if semantic_subtask_id in self.semantic_subtask_ids:
+            candidates.append(("semantic_subtask_id", semantic_subtask_id))
         execution_id = getattr(context, "agent_execution_id", None)
         if execution_id in self.agent_execution_ids:
             candidates.append(("agent_execution_id", execution_id))

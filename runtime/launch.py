@@ -1,6 +1,6 @@
 from typing_extensions import Literal
 from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, Field, model_validator
 from typing import Optional, Dict, Any, Union
 from dotenv import load_dotenv
 import traceback
@@ -116,9 +116,27 @@ class SchedulerConfig(BaseModel):
     max_workers: int = 64
     custom_syscalls: Optional[Dict[str, Any]] = None
 
+class SemanticSubtaskContext(BaseModel):
+    semantic_workflow_id: str
+    semantic_subtask_id: str
+    semantic_dependencies: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_identity(self):
+        if not self.semantic_workflow_id.strip() or not self.semantic_subtask_id.strip():
+            raise ValueError("semantic workflow and subtask identifiers must be non-empty")
+        if len(set(self.semantic_dependencies)) != len(self.semantic_dependencies):
+            raise ValueError("semantic dependencies must be unique")
+        if self.semantic_subtask_id in self.semantic_dependencies:
+            raise ValueError("a semantic subtask cannot depend on itself")
+        if any(not value.strip() for value in self.semantic_dependencies):
+            raise ValueError("semantic dependency identifiers must be non-empty")
+        return self
+
 class AgentSubmit(BaseModel):
     agent_id: str
     agent_config: Dict[str, Any]
+    casp_context: Optional[SemanticSubtaskContext] = None
 
 class QueryRequest(BaseModel):
     agent_name: str
@@ -127,6 +145,9 @@ class QueryRequest(BaseModel):
     # Added by the in-process Cerebrum transport to correlate requests with
     # the AIOS agent execution that issued them. Older clients may omit it.
     agent_execution_id: Optional[int] = None
+    semantic_workflow_id: Optional[str] = None
+    semantic_subtask_id: Optional[str] = None
+    semantic_dependencies: list[str] = Field(default_factory=list)
     # Optional per-request end-user identity for memory scoping.
     # When provided, context injection uses this instead of the
     # global latest_user_id, preventing cross-user contamination
@@ -632,7 +653,9 @@ async def submit_agent(config: AgentSubmit):
         
         _submit_agent = active_components["factory"]["submit"]
         execution_id = _submit_agent(
-            agent_name=config.agent_id, task_input=config.agent_config["task"]
+            agent_name=config.agent_id,
+            task_input=config.agent_config["task"],
+            casp_context=(config.casp_context.model_dump() if config.casp_context else None),
         )
         
         save_agent_process_info(
@@ -752,6 +775,9 @@ async def handle_query(request: QueryRequest):
         agent_execution_id=request.agent_execution_id,
         agent_id=request.agent_name,
         request_type=request.query_type,
+        semantic_workflow_id=request.semantic_workflow_id,
+        semantic_subtask_id=request.semantic_subtask_id,
+        semantic_dependencies=request.semantic_dependencies,
     )
     try:
         with bind_request_context(trace_context):

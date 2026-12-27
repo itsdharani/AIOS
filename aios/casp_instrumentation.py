@@ -25,6 +25,9 @@ _REQUEST_CONTEXT: contextvars.ContextVar[TraceContext | None] = contextvars.Cont
 _AGENT_EXECUTION_ID: contextvars.ContextVar[int | None] = contextvars.ContextVar(
     "aios_casp_agent_execution_id", default=None
 )
+_AGENT_SEMANTIC_CONTEXT: contextvars.ContextVar[dict[str, Any] | None] = contextvars.ContextVar(
+    "aios_casp_agent_semantic_context", default=None
+)
 _PROVIDER_CONTEXT: contextvars.ContextVar[tuple[TraceContext, str, str] | None] = (
     contextvars.ContextVar("aios_casp_provider_context", default=None)
 )
@@ -69,6 +72,9 @@ class TraceContext:
         agent_execution_id: int | None,
         agent_id: str,
         request_type: str,
+        semantic_workflow_id: str | None = None,
+        semantic_subtask_id: str | None = None,
+        semantic_dependencies: list[str] | None = None,
         origin_monotonic_ns: int,
         origin_wall_time_utc: str,
         writer: Callable[[dict[str, Any]], None],
@@ -82,6 +88,9 @@ class TraceContext:
         self.agent_execution_id = agent_execution_id
         self.agent_id = agent_id
         self.request_type = request_type
+        self.semantic_workflow_id = semantic_workflow_id
+        self.semantic_subtask_id = semantic_subtask_id
+        self.semantic_dependencies = list(semantic_dependencies or [])
         self.origin_monotonic_ns = origin_monotonic_ns
         self.origin_wall_time_utc = origin_wall_time_utc
         self._writer = writer
@@ -276,6 +285,10 @@ class TraceContext:
             ]
             if self.agent_execution_id is not None:
                 observed.append("agent_execution_id")
+            if self.semantic_subtask_id is not None:
+                observed.extend(("semantic_workflow_id", "semantic_subtask_id"))
+            if self.semantic_dependencies:
+                observed.append("semantic_dependencies")
             if self.syscall_id is not None:
                 observed.extend(("syscall_id", "aios_pid"))
             if self.provider is not None:
@@ -297,6 +310,9 @@ class TraceContext:
                 "agent_execution_id": self.agent_execution_id,
                 "agent_id": self.agent_id,
                 "request_type": self.request_type,
+                "semantic_workflow_id": self.semantic_workflow_id,
+                "semantic_subtask_id": self.semantic_subtask_id,
+                "semantic_dependencies": self.semantic_dependencies,
                 "provider": self.provider,
                 "model": self.model,
                 "timestamps": timestamps,
@@ -322,8 +338,9 @@ class TraceContext:
                     "runtime_observed": observed,
                     "inferred": [],
                     "unavailable": [
-                        "semantic_task_id", "dependencies", "deadline",
-                        "task_flexibility", "future_workflow", "carbon_intensity",
+                        *([] if self.semantic_subtask_id is not None else ["semantic_subtask_id"]),
+                        *([] if self.semantic_dependencies else ["dependencies"]),
+                        "deadline", "task_flexibility", "future_workflow", "carbon_intensity",
                     ],
                 },
             }
@@ -355,6 +372,9 @@ class CASPInstrumentation:
         agent_execution_id: int | None,
         agent_id: str,
         request_type: str,
+        semantic_workflow_id: str | None = None,
+        semantic_subtask_id: str | None = None,
+        semantic_dependencies: list[str] | None = None,
     ) -> TraceContext | None:
         if not self.enabled:
             return None
@@ -363,6 +383,9 @@ class CASPInstrumentation:
             agent_execution_id=agent_execution_id,
             agent_id=agent_id,
             request_type=request_type,
+            semantic_workflow_id=semantic_workflow_id,
+            semantic_subtask_id=semantic_subtask_id,
+            semantic_dependencies=semantic_dependencies,
             origin_monotonic_ns=self.origin_monotonic_ns,
             origin_wall_time_utc=self.origin_wall_time_utc,
             writer=self.write_record,
@@ -428,16 +451,24 @@ def bind_request_context(context: TraceContext | None) -> Iterator[None]:
 
 
 @contextmanager
-def bind_agent_execution(execution_id: int) -> Iterator[None]:
+def bind_agent_execution(
+    execution_id: int, semantic_context: dict[str, Any] | None = None
+) -> Iterator[None]:
     token = _AGENT_EXECUTION_ID.set(execution_id)
+    semantic_token = _AGENT_SEMANTIC_CONTEXT.set(semantic_context)
     try:
         yield
     finally:
+        _AGENT_SEMANTIC_CONTEXT.reset(semantic_token)
         _AGENT_EXECUTION_ID.reset(token)
 
 
 def current_agent_execution_id() -> int | None:
     return _AGENT_EXECUTION_ID.get()
+
+
+def current_agent_semantic_context() -> dict[str, Any] | None:
+    return _AGENT_SEMANTIC_CONTEXT.get()
 
 
 def install_agent_execution_transport() -> None:
@@ -455,6 +486,9 @@ def install_agent_execution_transport() -> None:
             if get_instrumentation().enabled and endpoint == "/query" and execution_id is not None:
                 data = dict(data)
                 data["agent_execution_id"] = execution_id
+                semantic_context = current_agent_semantic_context()
+                if semantic_context is not None:
+                    data.update(semantic_context)
             return _COMMUNICATION_POST_ORIGINAL(base_url, endpoint, data)
 
         post_with_execution_id.__name__ = "post_with_casp_execution_id"

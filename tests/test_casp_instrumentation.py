@@ -28,6 +28,7 @@ from aios.casp_instrumentation import (
 )
 from aios.casp_mock_provider import MockProviderFailure, mock_completion
 from aios.hooks.stores.queue import addMessage
+from aios.hooks.types.agent import AgentSubmitDeclaration
 from aios.scheduler.fifo_scheduler import FIFOScheduler
 from cerebrum.llm.apis import LLMQuery
 from cerebrum.utils import communication
@@ -64,6 +65,18 @@ def test_provider_context_accessor_returns_worker_bound_request(tmp_path):
     with bind_provider_context(context, "mock", "mock/casp-deterministic-v1"):
         assert current_provider_request_context() is context
     assert current_provider_request_context() is None
+
+
+def test_agent_submission_schema_accepts_explicit_semantic_context():
+    context = {
+        "semantic_workflow_id": "workflow-1",
+        "semantic_subtask_id": "workflow-1-answer",
+        "semantic_dependencies": [],
+    }
+    declaration = AgentSubmitDeclaration(
+        agent_name="example/assistant_agent", task_input="compute", casp_context=context
+    )
+    assert declaration.casp_context == context
 
 
 def read_records(path):
@@ -157,14 +170,22 @@ def test_concurrent_same_agent_requests_keep_execution_correlation(tmp_path, mon
     install_agent_execution_transport()
 
     def issue(execution_id):
+        semantic_context = {
+            "semantic_workflow_id": f"wf-{execution_id}",
+            "semantic_subtask_id": f"wf-{execution_id}/answer",
+            "semantic_dependencies": [],
+        }
         context = configure_instrumentation({
             "enabled": True, "trace_path": str(trace_path), "run_id": "concurrent"
         }).begin_request(
             agent_execution_id=execution_id,
             agent_id="example/assistant_agent",
             request_type="llm",
+            semantic_workflow_id=semantic_context["semantic_workflow_id"],
+            semantic_subtask_id=semantic_context["semantic_subtask_id"],
+            semantic_dependencies=semantic_context["semantic_dependencies"],
         )
-        with bind_agent_execution(execution_id), bind_request_context(context):
+        with bind_agent_execution(execution_id, semantic_context), bind_request_context(context):
             response = communication.send_request(
                 "example/assistant_agent",
                 LLMQuery(messages=[{"role": "user", "content": "test"}]),
@@ -178,11 +199,13 @@ def test_concurrent_same_agent_requests_keep_execution_correlation(tmp_path, mon
         results = list(pool.map(issue, (111111, 222222)))
 
     assert {payload["agent_execution_id"] for payload in captured} == {111111, 222222}
+    assert {payload["semantic_subtask_id"] for payload in captured} == {"wf-111111/answer", "wf-222222/answer"}
     assert {payload["agent_name"] for payload in captured} == {"example/assistant_agent"}
     records = read_records(trace_path)
     assert {record["agent_execution_id"] for record in records} == {111111, 222222}
     assert len({record["request_id"] for record in records}) == 2
     assert len({record["syscall_id"] for record in records}) == 2
+    assert {record["semantic_subtask_id"] for record in records} == {"wf-111111/answer", "wf-222222/answer"}
     assert {request_id for _, request_id in results} == {record["request_id"] for record in records}
     restore_agent_execution_transport()
 

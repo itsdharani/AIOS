@@ -14,3 +14,4 @@ class FactoryParams(BaseModel):
 class AgentSubmitDeclaration(BaseModel):
     agent_name: str
     task_input: str | int | float | dict | tuple | list
+    casp_context: dict[str, Any] | None = None

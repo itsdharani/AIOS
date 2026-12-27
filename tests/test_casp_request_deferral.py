@@ -75,11 +75,14 @@ class FakeLLM:
             syscall.event.set()
 
 
-def make_request(tracer, agent_id, execution_id, pid):
+def make_request(tracer, agent_id, execution_id, pid, *, semantic_subtask_id=None):
     context = tracer.begin_request(
         agent_execution_id=execution_id,
         agent_id=agent_id,
         request_type="llm",
+        semantic_workflow_id="wf-test" if semantic_subtask_id else None,
+        semantic_subtask_id=semantic_subtask_id,
+        semantic_dependencies=[],
     )
     context.attach_syscall(str(uuid.uuid4()), pid)
     syscall = FakeSyscall(context)
@@ -411,3 +414,30 @@ def test_exact_execution_id_selector_is_one_shot_and_does_not_match_agent_name_a
     assert policy.select(first) is None
     assert policy.select(selected) == (25, "agent_execution_id:707")
     assert policy.select(repeated) is None
+
+
+def test_semantic_selector_holds_only_the_designated_subtask_after_eligibility(tmp_path):
+    tracer = CASPInstrumentation(True, tmp_path / "semantic-selector.jsonl", run_id="semantic-selector")
+    queue = Queue()
+    selected = make_request(tracer, "same/agent_type", 801, 21, semantic_subtask_id="wf-a/critical")
+    peer = make_request(tracer, "same/agent_type", 802, 22, semantic_subtask_id="wf-a/peer")
+    queue.put(selected[1])
+    queue.put(peer[1])
+    llm = FakeLLM()
+    scheduler = make_scheduler(queue, deferral={
+        "enabled": True, "semantic_subtask_ids": ["wf-a/critical"],
+        "hold_ms": 60, "max_hold_ms": 100,
+    }, llm=llm)
+    run_scheduler_threads(scheduler)
+    try:
+        wait_for([peer[1].event])
+        assert not selected[1].event.wait(0.01)
+        wait_for([selected[1].event])
+    finally:
+        stop_scheduler_threads(scheduler)
+    record = selected[0].to_record()
+    assert record["semantic_subtask_id"] == "wf-a/critical"
+    assert record["deferral_selector"] == "semantic_subtask_id:wf-a/critical"
+    assert record["timestamps"]["eligibility"]["monotonic_offset_ms"] <= record["timestamps"]["deferral_start"]["monotonic_offset_ms"]
+    assert record["timestamps"]["deferral_release"]["monotonic_offset_ms"] <= record["timestamps"]["dispatch"]["monotonic_offset_ms"]
+    assert len(llm.executed) == 2 and len(set(llm.executed)) == 2
