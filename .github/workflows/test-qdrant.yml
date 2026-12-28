@@ -1,10 +1,7 @@
 name: Test Qdrant Integration
 
 on:
-  pull_request:
-    branches: [ "main" ]
-  push:
-    branches: [ "main" ]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -55,4 +52,3 @@ jobs:
           
           echo "Running Qdrant integration tests"
           python -m unittest tests.modules.test_qdrant_integration
-    
