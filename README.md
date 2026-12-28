@@ -13,6 +13,8 @@ AIOS is the AI Agent Operating System, which embeds large language model (LLM) i
 
 For CASP's opt-in runtime tracing, controlled native request deferral, offline mock experiments, and verification details, see [CASP runtime instrumentation](docs/CASP_RUNTIME_INSTRUMENTATION.md).
 
+The lightweight CASP Runtime Checks workflow runs automatically on pushes and pull requests. The Ollama and Qdrant integration workflows retain their tests but require manual dispatch; workflow cancellation remains enabled.
+
 ## 🏠 Architecture of AIOS
 ### Overview
 <p align="center">

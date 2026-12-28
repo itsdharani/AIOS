@@ -1,6 +1,6 @@
 # CASP runtime instrumentation
 
-This document describes the opt-in runtime traces, deterministic mock path, and controlled request-deferral experiment in this AIOS fork. `FIFOScheduler` can hold selected eligible requests before adapter handoff when explicitly enabled; the change is a fixed experimental gate, not semantic flexibility prediction or carbon-aware scheduling. The implementation measures only the request path AIOS currently exposes.
+This document describes opt-in runtime tracing, deterministic mock execution, and controlled native request deferral in this AIOS fork. `FIFOScheduler` can hold a selected eligible request before adapter handoff when explicitly enabled; this is a fixed experiment gate, not semantic flexibility prediction or carbon-aware scheduling. The current native pilot supplies semantic IDs and dependency metadata through the agent submission path, and AIOS correlates those declarations with observed runtime IDs. AIOS does not independently discover semantic task boundaries or workflow structure.
 
 ## Inputs and scope
 
@@ -18,12 +18,28 @@ The design was checked against these files in the adjacent Capstone repository:
   and [AIOS_AGENT_EXECUTION.md](https://github.com/itsdharani/Capstone_Dataset/blob/master/casp-agent-lab/docs/AIOS_AGENT_EXECUTION.md)
   document the target runtime path and known source/SDK behavior.
 
-AIOS exposes request and syscall lifecycle, but it does not expose a semantic
-subtask graph, dependency edges, task deadlines, flexibility labels, future
-workflow state or carbon intensity. The JSONL records leave these values
-unavailable; `request_id` is not a semantic `task_id`. `observation` explicitly
-separates runtime observations, an empty `inferred` list, and unavailable
-fields.
+AIOS exposes request and syscall lifecycle. The CASP submission adapter can
+also carry caller-declared workflow IDs, semantic subtask IDs, and known
+dependency IDs into the matching request trace. These declarations are not
+automatically inferred or validated as a complete workflow graph. Task
+deadlines, flexibility labels, future workflow state, and carbon intensity
+remain unavailable unless another explicit source supplies them. A
+`request_id` is not a semantic `task_id`; `observation` distinguishes runtime
+observations, inferred values, and unavailable fields.
+
+## Current native pilot and CI status
+
+Capstone's canonical pilot contains 100 native immediate/deferred AssistantAgent
+pairs plus 23 historical CASP Engine records. The native cases preserve explicit
+semantic-to-execution/request/syscall mappings and independent acceptance
+evidence. They are all isolated one-subtask workflows with empty dependency
+lists; they do not demonstrate executed multi-step semantic workflows or
+dynamic dependency revelation. See the canonical release and its limitations
+in the linked Capstone documentation. The AIOS CASP Runtime Checks workflow
+passed on `main` at `73fd4f497ab055c544a759eff01100e778924ece` (29 focused
+instrumentation/deferral tests and syntax checks). Ollama and Qdrant integration
+workflows are manual-only and were not rerun after their trigger change; the
+existing workflow cancellation mechanism was left unchanged.
 
 ## Source changes and rationale
 
@@ -31,6 +47,7 @@ fields.
 |---|---|---|---|
 | Added `aios/casp_instrumentation.py` with opt-in `CASPInstrumentation`, lock-protected `TraceContext`, context variables, JSONL serialization and credential redaction. | Capture request/syscall lifecycle and provider usage without changing the scheduling decision. | Logging by `agent_id` alone loses concurrent same-type correlation. A global mutable “current request” would mix thread requests. | Six targeted pytest tests pass; both native-agent mock runs contain unique request/syscall IDs and their exact agent execution IDs. |
 | Added `agent_execution_id` to `runtime.launch.QueryRequest`; in `aios/hooks/modules/agent.py::useFactory`, reserve the existing random execution ID before submitting the worker, then bind it around `agent.run()`. `install_agent_execution_transport()` adds the context-local ID in Cerebrum `communication.post()` for `/query`. | The factory previously reserved an ID after submitting the worker. Two runs of `example/assistant_agent` can overlap, so the agent name cannot identify which execution sent a request. | Matching by agent name or thread scheduling order is ambiguous under concurrency. A new SDK dependency/API was unnecessary; the existing in-process transport is the boundary. | Concurrent tests submit the same agent name under two execution IDs and verify two distinct request and syscall IDs. End-to-end runs correlate every trace with a `/agents/submit` execution ID. |
+| Added optional CASP context to `runtime.launch::AgentSubmit` and `QueryRequest`; the local Cerebrum transport carries caller-declared workflow, semantic subtask, dependency, and feature-cutoff metadata into `TraceContext`. `RequestDeferralPolicy` can match the explicit semantic subtask ID after FIFO eligibility. | Runtime syscall and request IDs do not reveal semantic meaning; the pilot needs explicit metadata to attribute a controlled hold without conflating ID namespaces. | Guessing semantics from prompt text, agent identity, request order, or syscall IDs would create unsupported labels and ambiguous joins. | Capstone's semantic runner/trace tests and the 100-pair raw release verify explicit semantic-to-execution/request/syscall joins; all 200 pair-linked AIOS bundles validate. The pilot uses one semantic subtask per AssistantAgent run and does not establish general multi-step boundaries. |
 | Added hooks in `runtime/launch.py::handle_query`, `aios/syscall/syscall.py::SyscallExecutor._execute_syscall`, `aios/hooks/stores/queue.py::addMessage`, and `aios/scheduler/fifo_scheduler.py::FIFOScheduler._execute_syscall` / `_execute_batch_syscalls`. | These are the actual arrival, syscall creation, queue insertion and FIFO dispatch boundaries. | Instrumenting agent code alone misses queue and scheduler delay. Changing scheduler selection or batch timing would confound measurements. | Trace timestamp ordering and queue-duration unit tests; native kernel runs used the normal queue and FIFO scheduler. |
 | Expose `current_provider_request_context()` from `aios/casp_instrumentation.py` for provider workers. | The provider `ContextVar` is explicitly bound in `LLMAdapter.execute_llm_syscall`; the inbound HTTP request `ContextVar` may not propagate into a worker thread. External attempt logs need the trace request ID at the exact provider boundary. | Matching concurrent calls by order or agent name is ambiguous. Reading private context variables from an external runner couples it to implementation details. | New targeted test verifies the accessor is populated only inside `bind_provider_context`; the Capstone run validator joins provider-attempt IDs to request IDs. |
 | Added provider timing around `aios/llm_core/adapter.py::LLMAdapter.execute_llm_syscall` and `_get_model_response`; `call_provider()` hooks LiteLLM and direct OpenAI completion paths (including `aios/context/simple_context.py`). | The adapter has the selected backend/model and the call boundary; response usage is available there when returned. | Timing just the whole `/query` path cannot separate queue wait from provider duration. A scheduler-side provider estimate would be inferred. | Mock success traces include provider/model, provider timestamps/duration and mock usage. Failure traces include provider completion and sanitized error. |
@@ -195,11 +212,12 @@ appends one compact JSON object per line, and flushes after each write.
 
 The Capstone schema's `attempts.jsonl` represents semantic task attempts and
 includes fields such as `ready`, `dispatch`, `start`, `end`, `worker_wait_ms`
-and `llm_request_ms`. These AIOS records are request/syscall observations and
-do not contain the dataset's semantic `task_id`, dependency graph, deadline,
-flexibility label, or task-level readiness. A later adapter can join or map
-them only when an experiment has an independently observed semantic task
-mapping; this instrumentation creates no such mapping.
+and `llm_request_ms`. Base request/syscall observations do not by themselves
+contain a semantic task ID, dependency graph, deadline, flexibility label, or
+task-level readiness. For the native pilot, the explicit CASP context is
+carried alongside those runtime observations and links a declared semantic
+task to its execution/request/syscall IDs. It does not establish unprovided
+dependencies or deadlines.
 
 ## Reproducing the offline experiment
 
@@ -211,12 +229,12 @@ The AIOS checkout's test-only addition is
 prepared Python 3.11 environment outside Git. No venv or provider key is stored
 in either repository.
 
-The pinned environment is CPython 3.11.14, and the current branch is
-`casp/native-request-deferral`. Its source history is based on
-`292d98f78c835499df18cdb6de6325bba1895862` and includes signed runtime
-instrumentation and request-deferral commits; `casp/runtime-instrumentation`
-is an ancestor. No working-tree changes are needed to reproduce the offline
-tests. Cerebrum `aios-agent-sdk==0.0.3`
+The pinned environment is CPython 3.11.14. The runtime instrumentation and
+request-deferral implementation is merged to AIOS `main`; current verified
+head is `73fd4f497ab055c544a759eff01100e778924ece`. The feature history is
+based on `292d98f78c835499df18cdb6de6325bba1895862`, and
+`casp/runtime-instrumentation` is an ancestor. No working-tree changes are
+needed to reproduce the offline tests. Cerebrum `aios-agent-sdk==0.0.3`
 from commit `ab7e434aa9cf3109ffd819779c06c08569218c71`, LiteLLM 1.114.2,
 FastAPI 0.168.4, OpenAI Python SDK 3.74.1, and pytest 9.2.0. The Cerebrum
 revision and dependency pins are recorded in
@@ -247,7 +265,7 @@ standard artifact names. `--scenario success|provider_error` and
 
 ## Verification and preserved artifacts
 
-The source changes are on `casp/native-request-deferral`. The focused AIOS
+The source changes are on AIOS `main`. The focused AIOS
 deferral/instrumentation suite passes 27 tests; an additional offline set of
 29 existing memory, write-barrier and mock-registration tests passes, and full
 collection reports 340 tests with zero collection errors. The complete AIOS
@@ -295,7 +313,9 @@ An example record is the first line of `artifacts/casp/mock-success.jsonl`:
 it is an `example/assistant_agent` `llm` request with provider `mock`, model
 `mock/casp-deterministic-v1`, input/output token counts 143/1 from the mock,
 `execution_status: "completed"`, a 994.090310 ms queue wait, and
-`observation.unavailable` listing the semantic fields AIOS does not expose.
+`observation.unavailable` listing semantic fields not supplied in that
+generic mock-run scenario. The later native-pilot adapter supplies explicit
+semantic context for its selected cases.
 The exact generated IDs and timestamps are retained in that JSONL file.
 
 The JSONL trace has no prompt text or generated response text. Token counts
@@ -317,13 +337,15 @@ Ollama was not exercised. A local Hugging Face `HfLocalBackend.generate()`
 call is not a LiteLLM completion and does not currently get provider-boundary
 timestamps.
 
-The experimental `FIFOScheduler._execute_batch_syscalls()` gate is now
-implemented and tested. Future integration still needs an explicit semantic
-task mapping and independently supplied workflow/deadline state; it must not
-infer them from request IDs. A later scheduling policy should consume only
-signals observed at its decision point. No classifier, semantic flexibility
-rule, carbon-aware policy, task-label generation, or energy measurement is
-implemented.
+The experimental `FIFOScheduler._execute_batch_syscalls()` gate is implemented
+and tested. The native pilot provides explicit semantic task mappings for its
+single-call AssistantAgent cases. Broader integration still needs verified
+semantic boundaries for multi-call agents and independently supplied workflow
+and deadline state; none may be inferred from request IDs. A later scheduling
+policy should consume only signals observed at its decision point. No
+classifier, semantic flexibility predictor, carbon-aware policy, or energy
+measurement is implemented; the pilot's independent labels are dataset
+evidence, not a runtime predictor.
 
 ## Troubleshooting and known limitations
 
