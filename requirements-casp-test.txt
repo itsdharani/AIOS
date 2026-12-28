@@ -13,6 +13,7 @@ numpy==1.24.3
 scikit-learn
 chromadb
 qdrant-client
+llama-index-core==0.10.19
 nltk
 pulp
 gdown
