@@ -17,5 +17,6 @@ nltk
 pulp
 gdown
 tqdm
+watchdog>=2.1.9
 git+https://github.com/agiresearch/Cerebrum.git@ab7e434aa9cf3109ffd819779c06c08569218c71
 fakeredis==2.42.0
