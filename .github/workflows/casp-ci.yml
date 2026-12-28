@@ -1,0 +1,45 @@
+name: CASP Runtime Checks
+
+on:
+  push:
+    branches:
+      - casp/native-semantic-subtasks
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  casp-runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: requirements-casp-test.txt
+
+      - name: Install CPU and focused test dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch
+          python -m pip install -r requirements-casp-test.txt
+
+      - name: Check CASP runtime syntax
+        run: >-
+          python -m py_compile
+          aios/casp_instrumentation.py
+          aios/casp_mock_provider.py
+          aios/scheduler/request_deferral.py
+          aios/scheduler/fifo_scheduler.py
+
+      - name: Run CASP instrumentation and request-deferral tests
+        run: >-
+          python -m pytest -q
+          tests/test_casp_instrumentation.py
+          tests/test_casp_request_deferral.py

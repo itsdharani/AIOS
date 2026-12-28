@@ -1,3 +1,21 @@
-# Optional test dependency for the CASP runtime instrumentation suite.
+# Dependencies required to import and run the offline CASP instrumentation and
+# request-deferral tests. The scheduler import path loads its supported LLM and
+# memory backends, so their libraries are included without model downloads.
 pytest==9.2.0
+pydantic>=2.7.0,<3
+litellm==1.114.2
+openai
+requests
+PyYAML
+transformers
+sentence-transformers
+numpy==1.24.3
+scikit-learn
+chromadb
+qdrant-client
+nltk
+pulp
+gdown
+tqdm
+git+https://github.com/agiresearch/Cerebrum.git@ab7e434aa9cf3109ffd819779c06c08569218c71
 fakeredis==2.42.0
